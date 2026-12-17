@@ -136,19 +136,19 @@ Copy `.env.example` for local tooling. Do not commit a populated `.env`; product
 
 ## CLI
 
-The CLI is published as `@flakecheck/cli`; users do not need to clone this repository:
+The CLI is published as `@onurdrsn/flakecheck`; users do not need to clone this repository:
 
 ```sh
-npm install --global @flakecheck/cli
+npm install --global @onurdrsn/flakecheck
 # or use it without a global install:
-npx @flakecheck/cli server --url https://flakecheck.example.com
+npx @onurdrsn/flakecheck server --url https://flakecheck.example.com
 ```
 
 The scoped package is configured for public npm publishing. From the repository root, publish it with:
 
 ```sh
-pnpm --filter @flakecheck/cli run build
-pnpm --filter @flakecheck/cli publish --access public
+pnpm --filter @onurdrsn/flakecheck run build
+pnpm --filter @onurdrsn/flakecheck publish --access public
 ```
 
 Open the hosted web dashboard from any project directory:
@@ -163,7 +163,7 @@ Use `--no-open` in CI or headless environments. `server` opens the FlakeCheck we
 Build and invoke the local binary:
 
 ```sh
-pnpm --filter @flakecheck/cli run build
+pnpm --filter @onurdrsn/flakecheck run build
 node packages/cli/dist/index.js --help
 ```
 
@@ -180,7 +180,7 @@ node packages/cli/dist/index.js doctor
 If `flakecheck` is installed globally, rebuild or relink it after changing the CLI. A stale binary can continue to report `duplex option is required when sending a body` when streaming a report:
 
 ```sh
-pnpm --filter @flakecheck/cli run build
+pnpm --filter @onurdrsn/flakecheck run build
 pnpm link --global ./packages/cli
 flakecheck doctor
 ```
@@ -291,7 +291,7 @@ After configuring the CLI in a CI job, ingest and analyze reports, then publish 
 - name: Install FlakeCheck
   run: pnpm install --frozen-lockfile
 - name: Configure FlakeCheck
-  run: pnpm --filter @flakecheck/cli run build
+  run: pnpm --filter @onurdrsn/flakecheck run build
   env:
     FLAKECHECK_TOKEN: ${{ secrets.FLAKECHECK_TOKEN }}
 - name: Analyze flakes
