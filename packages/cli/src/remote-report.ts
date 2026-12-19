@@ -248,49 +248,8 @@ export function renderRemoteAnalysisReport(input: RemoteReportInput, palette: Pa
   // ── Detected Flaky Tests ──
   const flakes = dedupeAndSortFlakes(input.flakes ?? []);
   if (flakes.length > 0) {
-    const flakeRows: TableCell[][] = flakes.map((flake) => {
-      const failedText = flake.failCount !== undefined && flake.sampleSize !== undefined
-        ? `${flake.failCount}/${flake.sampleSize}`
-        : '-';
-      const ciText = flake.confidenceLow !== undefined && flake.confidenceHigh !== undefined
-        ? `${formatPercent(flake.confidenceLow)}–${formatPercent(flake.confidenceHigh)}`
-        : '-';
-      return [
-        { text: truncate(flake.displayName, 40) },
-        { text: truncate(flake.filePath, 28) },
-        { text: flake.category, color: categoryColor(flake.category) },
-        { text: flake.rootCause },
-        { text: failedText },
-        { text: ciText },
-        { text: String(flake.flakinessScore), ...(flake.flakinessScore >= 35 ? { color: 'yellow' as const } : {}) },
-      ];
-    });
-    lines.push(p.paint('bold', '  Detected Flaky Tests'));
-    lines.push(renderTable([
-      { header: 'TEST' },
-      { header: 'FILE' },
-      { header: 'CLASSIFICATION' },
-      { header: 'ROOT CAUSE' },
-      { header: 'FAILED', align: 'right' },
-      { header: 'WILSON 95% CI', align: 'right' },
-      { header: 'SCORE', align: 'right' },
-    ], flakeRows, p));
-    lines.push(p.paint('gray', '  FAILED = failed/total attempts · WILSON 95% CI = confidence interval on instability rate · SCORE = 0–100 flakiness'));
-    lines.push('');
-
-    // ── Recommended Quarantine Actions ──
-    lines.push(p.paint('bold', '  Recommended Quarantine Actions'));
-    flakes.forEach((flake, index) => {
-      const n = `${index + 1}.`.padStart(3);
-      const where = flake.filePath !== '-' ? `${flake.filePath} › ${flake.displayName}` : flake.displayName;
-      lines.push(`  ${n} ${p.paint('yellow', 'QUARANTINE')} ${where}`);
-      const detail = flake.remediation
-        ? `${flake.category} · ${flake.rootCause} — ${flake.remediation}`
-        : `${flake.category} · ${flake.rootCause}`;
-      lines.push(`       ${p.paint('gray', detail)}`);
-      lines.push(`       ${p.paint('cyan', `$ flakecheck quarantine ${flake.testId} --action add --reason "${flake.category}: ${flake.rootCause}"`)}`);
-    });
-    lines.push('');
+    lines.push(...renderFlakesTableSection(flakes, p));
+    lines.push(...renderQuarantineActionsSection(flakes, p));
   } else {
     // ── Verdict ──
     const onlyInsufficient = analysis.classifiedCount > 0
@@ -307,6 +266,307 @@ export function renderRemoteAnalysisReport(input: RemoteReportInput, palette: Pa
   }
 
   lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', gatewayUrl)}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+function renderFlakesTableSection(flakes: readonly ParsedFlake[], p: Palette): string[] {
+  const flakeRows: TableCell[][] = flakes.map((flake) => {
+    const failedText = flake.failCount !== undefined && flake.sampleSize !== undefined
+      ? `${flake.failCount}/${flake.sampleSize}`
+      : '-';
+    const ciText = flake.confidenceLow !== undefined && flake.confidenceHigh !== undefined
+      ? `${formatPercent(flake.confidenceLow)}–${formatPercent(flake.confidenceHigh)}`
+      : '-';
+    return [
+      { text: truncate(flake.displayName, 40) },
+      { text: truncate(flake.filePath, 28) },
+      { text: flake.category, color: categoryColor(flake.category) },
+      { text: flake.rootCause },
+      { text: failedText },
+      { text: ciText },
+      { text: String(flake.flakinessScore), ...(flake.flakinessScore >= 35 ? { color: 'yellow' as const } : {}) },
+    ];
+  });
+  return [
+    p.paint('bold', '  Detected Flaky Tests'),
+    renderTable([
+      { header: 'TEST' },
+      { header: 'FILE' },
+      { header: 'CLASSIFICATION' },
+      { header: 'ROOT CAUSE' },
+      { header: 'FAILED', align: 'right' },
+      { header: 'WILSON 95% CI', align: 'right' },
+      { header: 'SCORE', align: 'right' },
+    ], flakeRows, p),
+    p.paint('gray', '  FAILED = failed/total attempts · WILSON 95% CI = confidence interval on instability rate · SCORE = 0–100 flakiness'),
+    '',
+  ];
+}
+
+function renderQuarantineActionsSection(flakes: readonly ParsedFlake[], p: Palette): string[] {
+  const lines: string[] = [p.paint('bold', '  Recommended Quarantine Actions')];
+  flakes.forEach((flake, index) => {
+    const n = `${index + 1}.`.padStart(3);
+    const where = flake.filePath !== '-' ? `${flake.filePath} › ${flake.displayName}` : flake.displayName;
+    lines.push(`  ${n} ${p.paint('yellow', 'QUARANTINE')} ${where}`);
+    const detail = flake.remediation
+      ? `${flake.category} · ${flake.rootCause} — ${flake.remediation}`
+      : `${flake.category} · ${flake.rootCause}`;
+    lines.push(`       ${p.paint('gray', detail)}`);
+    lines.push(`       ${p.paint('cyan', `$ flakecheck quarantine ${flake.testId} --action add --reason "${flake.category}: ${flake.rootCause}"`)}`);
+  });
+  lines.push('');
+  return lines;
+}
+
+/* ───────────────────────────── Flakes ───────────────────────────── */
+
+export interface FlakesReportInput {
+  readonly repo: string;
+  readonly gatewayUrl: string;
+  readonly items: readonly RemoteFlakeItem[];
+}
+
+export function renderFlakesReport(input: FlakesReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const flakes = dedupeAndSortFlakes(input.items);
+  const countLabel = flakes.length === 1 ? '1 active flake' : `${flakes.length} active flakes`;
+  const lines: string[] = [
+    '',
+    `${p.paint('bold', '🧪 FlakeCheck Active Flakes')} ${p.paint('gray', `· ${input.repo} · ${countLabel}`)}`,
+    '',
+  ];
+  if (flakes.length === 0) {
+    lines.push(`  ${p.paint('green', `✔ No active flakes detected for ${input.repo}.`)}`);
+    lines.push('');
+  } else {
+    lines.push(...renderFlakesTableSection(flakes, p));
+    lines.push(...renderQuarantineActionsSection(flakes, p));
+  }
+  lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', input.gatewayUrl)}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Ingest ───────────────────────────── */
+
+export interface IngestFileResult {
+  readonly file: string;
+  readonly runId: string;
+  readonly attempts: number;
+}
+
+export interface IngestReportInput {
+  readonly repo: string;
+  readonly format: string;
+  readonly runId: string;
+  readonly branch?: string | undefined;
+  readonly commitSha?: string | undefined;
+  readonly totalAttempts: number;
+  readonly files: readonly IngestFileResult[];
+}
+
+export function renderIngestReport(input: IngestReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const label = (text: string) => p.paint('cyan', text.padEnd(16));
+  const lines: string[] = [
+    '',
+    `${p.paint('bold', '📥 FlakeCheck Ingest Summary')} ${p.paint('gray', `· ${input.repo}`)}`,
+    '',
+    `  ${label('Run ID')}${p.paint('bold', input.runId)}`,
+    `  ${label('Format')}${input.format}`,
+    `  ${label('Files')}${input.files.length}`,
+    `  ${label('Total Attempts')}${p.paint(input.totalAttempts > 0 ? 'green' : 'gray', String(input.totalAttempts))}`,
+  ];
+  if (input.branch || input.commitSha) {
+    const parts = [
+      input.branch ? `branch=${input.branch}` : '',
+      input.commitSha ? `commit=${input.commitSha.slice(0, 7)}` : '',
+    ].filter(Boolean);
+    lines.push(`  ${label('Git')}${parts.join(' ')}`);
+  }
+  lines.push('');
+  if (input.files.length > 0) {
+    const rows: TableCell[][] = input.files.map((entry) => [
+      { text: truncate(entry.file, 52) },
+      { text: String(entry.attempts), color: entry.attempts > 0 ? 'green' : 'gray' },
+      { text: entry.runId.slice(0, 8), color: 'gray' },
+    ]);
+    lines.push(renderTable([
+      { header: 'FILE' },
+      { header: 'ATTEMPTS', align: 'right' },
+      { header: 'RUN ID' },
+    ], rows, p));
+    lines.push('');
+  }
+  lines.push(`${p.paint('bold', 'Next:')} ${p.paint('cyan', 'flakecheck analyze --window 30')}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Quarantine ───────────────────────────── */
+
+export interface QuarantineActionInput {
+  readonly repo: string;
+  readonly testId: string;
+  readonly action: 'add' | 'remove';
+  readonly reason?: string | undefined;
+}
+
+export function renderQuarantineActionReport(input: QuarantineActionInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const label = (text: string) => p.paint('cyan', text.padEnd(14));
+  const actionBadge = input.action === 'add'
+    ? p.paint('yellow', p.paint('bold', 'QUARANTINED'))
+    : p.paint('green', p.paint('bold', 'REMOVED FROM QUARANTINE'));
+  const lines: string[] = [
+    '',
+    p.paint('bold', '🛡️ FlakeCheck Quarantine'),
+    '',
+    `  ${label('Action')}${actionBadge}`,
+    `  ${label('Test ID')}${input.testId}`,
+    `  ${label('Repository')}${input.repo}`,
+  ];
+  if (input.reason) {
+    lines.push(`  ${label('Reason')}${input.reason}`);
+  }
+  lines.push('');
+  lines.push(`${p.paint('bold', 'Inspect active flakes:')} ${p.paint('cyan', 'flakecheck flakes')}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+export interface QuarantineListInput {
+  readonly repo: string;
+  readonly gatewayUrl: string;
+  readonly testId: string;
+  readonly items: readonly RemoteFlakeItem[];
+}
+
+export function renderQuarantineListReport(input: QuarantineListInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const flakes = dedupeAndSortFlakes(input.items);
+  const lines: string[] = [
+    '',
+    `${p.paint('bold', '🛡️ FlakeCheck Quarantine')} ${p.paint('gray', `· ${input.testId}`)}`,
+    '',
+  ];
+  if (flakes.length === 0) {
+    lines.push(`  ${p.paint('cyan', 'ℹ')} No active flake entries found for ${input.testId}.`);
+    lines.push('');
+  } else {
+    lines.push(...renderFlakesTableSection(flakes, p));
+  }
+  lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', input.gatewayUrl)}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Doctor ───────────────────────────── */
+
+export interface DoctorServiceCheck {
+  readonly id?: string;
+  readonly name: string;
+  readonly component?: string;
+  readonly type?: string;
+  readonly probe?: string;
+  readonly capability?: string;
+  readonly state?: 'fulfilled' | 'rejected';
+  readonly status: 'ok' | 'error';
+  readonly healthy?: boolean;
+  readonly httpStatus?: number;
+  readonly durationMs?: number;
+  readonly checkedAt?: string;
+  readonly detail?: string;
+  readonly error?: string;
+}
+
+export interface DoctorReportInput {
+  readonly configFile: string;
+  readonly configLoaded: boolean;
+  readonly gatewayUrl: string;
+  readonly repo: string;
+  readonly token: string;
+  readonly git: { readonly commitSha?: string; readonly branch?: string };
+  readonly hasRepoCredentials: boolean;
+  readonly repoAuthOk: boolean;
+  readonly repoAuthError: string | null;
+  readonly overallHealthy: boolean;
+  readonly healthError: string | null;
+  readonly edge?: { readonly colo?: string; readonly protocol?: string } | null;
+  readonly checks: readonly DoctorServiceCheck[];
+}
+
+export function renderDoctorReport(input: DoctorReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const label = (text: string) => p.paint('cyan', text.padEnd(16));
+  const lines: string[] = [
+    '',
+    `${p.paint('bold', '🩺 FlakeCheck Doctor')} ${p.paint('gray', `· ${input.gatewayUrl}`)}`,
+    '',
+    p.paint('bold', '  Configuration'),
+    `  ${label('Config File')}${input.configLoaded ? `${p.paint('green', input.configFile)} (loaded)` : p.paint('gray', `${input.configFile} not found (using CLI flags)`)}`,
+    `  ${label('Gateway URL')}${input.gatewayUrl}`,
+  ];
+  if (input.repo) lines.push(`  ${label('Repository')}${input.repo}`);
+  if (input.token) lines.push(`  ${label('API Token')}${input.token.slice(0, 6)}...${input.token.slice(-4)}`);
+  if (input.git.commitSha || input.git.branch) {
+    lines.push(`  ${label('Git Context')}branch=${input.git.branch ?? 'detached'} commit=${input.git.commitSha ? input.git.commitSha.slice(0, 7) : 'n/a'}`);
+  }
+  const authStatus = !input.hasRepoCredentials
+    ? p.paint('gray', 'Skipped (pass --repo & --token or run "flakecheck init")')
+    : input.repoAuthOk
+      ? p.paint('green', `Verified for ${input.repo}`)
+      : p.paint('yellow', `Warning: ${input.repoAuthError ?? 'unable to verify token'}`);
+  lines.push(`  ${label('Repo Auth')}${authStatus}`);
+  lines.push('');
+
+  lines.push(p.paint('bold', '  Gateway & Backend Services'));
+  if (input.healthError) {
+    lines.push(`  ${p.paint('red', '✖')} Gateway unreachable: ${input.healthError}`);
+  } else {
+    const edgeDetail = input.edge?.colo
+      ? `Edge: ${input.edge.colo} · ${input.edge.protocol ?? 'HTTP/2'}`
+      : 'HTTP /api/health';
+    const serviceRows: TableCell[][] = [
+      [
+        { text: 'Gateway Service' },
+        { text: 'gateway', color: 'gray' },
+        { text: 'OK', color: 'green' },
+        { text: '-' },
+        { text: truncate(edgeDetail, 44), color: 'gray' },
+      ],
+      ...input.checks.map((check): TableCell[] => {
+        const isOk = check.status === 'ok';
+        const detailText = isOk ? (check.detail ?? check.probe ?? '-') : (check.error ?? check.detail ?? '-');
+        return [
+          { text: truncate(check.name, 28) },
+          { text: truncate(check.component ?? '-', 18), color: 'gray' },
+          { text: isOk ? 'OK' : 'ERROR', color: isOk ? 'green' : 'red' },
+          { text: check.durationMs !== undefined ? `${check.durationMs}ms` : '-' },
+          { text: truncate(detailText, 44), color: isOk ? 'gray' : 'red' },
+        ];
+      }),
+    ];
+    lines.push(renderTable([
+      { header: 'SERVICE' },
+      { header: 'COMPONENT' },
+      { header: 'STATUS' },
+      { header: 'LATENCY', align: 'right' },
+      { header: 'DETAIL' },
+    ], serviceRows, p));
+  }
+  lines.push('');
+
+  lines.push(p.paint('bold', '  Verdict'));
+  if (input.overallHealthy && (input.repoAuthOk || !input.hasRepoCredentials)) {
+    lines.push(`  ${p.paint('green', '✔ All checked systems and services are operational.')}`);
+  } else if (input.overallHealthy) {
+    lines.push(`  ${p.paint('yellow', '! Services are healthy, but repository token verification requires attention.')}`);
+  } else {
+    lines.push(`  ${p.paint('red', '✖ Gateway health is degraded or unreachable.')}`);
+  }
   lines.push('');
   return lines.join('\n');
 }

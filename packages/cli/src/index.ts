@@ -21,7 +21,14 @@ import {
   type LocalOutput,
 } from './local-report.js';
 import {
+  renderDoctorReport,
+  renderFlakesReport,
+  renderIngestReport,
+  renderQuarantineActionReport,
+  renderQuarantineListReport,
   renderRemoteAnalysisReport,
+  type DoctorServiceCheck,
+  type IngestFileResult,
   type RemoteAnalysisResponse,
   type RemoteSummaryResponse,
 } from './remote-report.js';
@@ -117,12 +124,6 @@ function filesFor(input: string): string[] {
 }
 function requireDir(path: string): string[] { return readdirSync(path); }
 function isDirectory(path: string) { return statSync(path).isDirectory(); }
-function outputTable(items: Flake[]) {
-  const rows = items.map((item) => [item.category ?? '-', `${item.confidence ?? 0}%`, item.testName ?? item.testId ?? '-', item.filePath ?? '-']);
-  const widths = rows.reduce((acc, row) => acc.map((size, index) => Math.max(size, row[index].length)), ['CATEGORY'.length, 'CONF'.length, 'TEST'.length, 'FILE'.length]);
-  const line = (row: string[]) => row.map((value, index) => value.padEnd(widths[index])).join('  ');
-  return `\x1b[36m${line(['CATEGORY', 'CONF', 'TEST', 'FILE'])}\x1b[0m\n${rows.map((row) => `${row[0]?.includes('FLAKE') ? '\x1b[33m' : '\x1b[31m'}${line(row)}\x1b[0m`).join('\n')}`;
-}
 function asCsv(items: Flake[]) { return ['test_id,run_id,category,confidence,file_path,test_name', ...items.map((item) => [item.testId, item.runId, item.category, item.confidence, item.filePath, item.testName].map((value) => `"${String(value ?? '').replaceAll('"', '""')}"`).join(','))].join('\n'); }
 function asMarkdown(items: Flake[]) { return ['| Test | Category | Confidence | File |', '|---|---|---:|---|', ...items.map((item) => `| ${item.testName ?? item.testId ?? '-'} | ${item.category ?? '-'} | ${item.confidence ?? 0}% | ${item.filePath ?? '-'} |`)].join('\n'); }
 function addCommonOptions(command: Command) { return command.option('-c, --config <path>', 'configuration path', configPath); }
@@ -167,6 +168,7 @@ program.command('init').description('create a repository-scoped CLI configuratio
   .action((options: { gateway: string; repo: string; token: string }) => {
     writeFileSync(configPath, `${JSON.stringify({ gatewayUrl: options.gateway.replace(/\/+$/, ''), repo: options.repo, token: options.token }, null, 2)}\n`, { mode: 0o600 });
     console.log(`Wrote ${configPath}`);
+    console.log('Next: run "flakecheck doctor" to verify Gateway connectivity.');
   });
 class Spinner {
   private timer?: NodeJS.Timeout;
@@ -266,7 +268,8 @@ program.command('ingest <files...>').description('stream one or more test report
   .option('--branch <name>', 'Git branch name')
   .option('--run-id <id>', 'shared run identifier to group multiple test report files')
   .action(async (inputs: string[], options: { format: Format; commit?: string; branch?: string; runId?: string }) => {
-    const api = client();
+    const config = loadConfig();
+    const api = new GatewayClient(config);
     const files = [...new Set(inputs.flatMap((input) => filesFor(input)))];
     if (!files.length) throw new CliError(1, `No files matched ${inputs.join(', ')}`);
 
@@ -277,6 +280,7 @@ program.command('ingest <files...>').description('stream one or more test report
 
     let totalIngestedAttempts = 0;
     let groupedRunId = '';
+    const ingestedFiles: IngestFileResult[] = [];
 
     for (const file of files) {
       if (!existsSync(file)) throw new CliError(1, `Report does not exist: ${posixPath(file)}`);
@@ -299,6 +303,7 @@ program.command('ingest <files...>').description('stream one or more test report
         });
         groupedRunId = response.runId;
         totalIngestedAttempts += response.ingestedAttempts;
+        ingestedFiles.push({ file: displayPath(file), runId: response.runId, attempts: response.ingestedAttempts });
         spinner.stop('ok', `${posixPath(file)}: ${response.runId.slice(0, 8)}… (${response.ingestedAttempts} attempts ingested) [commit: ${commitSha ? commitSha.slice(0, 7) : 'n/a'}]`);
       } catch (err) {
         spinner.stop('error', `Failed to ingest ${posixPath(file)}`);
@@ -306,8 +311,16 @@ program.command('ingest <files...>').description('stream one or more test report
       }
     }
 
-    if (files.length > 1 && groupedRunId) {
-      console.log(`\n\x1b[32m✔\x1b[0m Grouped ${files.length} test files under Run ID \x1b[36m${groupedRunId}\x1b[0m (${totalIngestedAttempts} total attempts).`);
+    if (groupedRunId) {
+      console.log(renderIngestReport({
+        repo: config.repo,
+        format: options.format,
+        runId: groupedRunId,
+        branch: branch || undefined,
+        commitSha,
+        totalAttempts: totalIngestedAttempts,
+        files: ingestedFiles,
+      }, createPalette(Boolean(process.stdout.isTTY))));
     }
   });
 
@@ -389,20 +402,52 @@ program.command('analyze [files...]').description('classify the current reposito
 program.command('flakes').description('list active flakes')
   .option('--format <format>', 'table or json', 'table')
   .action(async (options: { format: string }) => {
-    const result = await client().flakes();
+    const config = loadConfig();
+    const result = await new GatewayClient(config).flakes();
     if (options.format === 'json') console.log(JSON.stringify(result.items, null, 2));
-    else if (options.format === 'table') console.log(result.items.length ? outputTable(result.items) : 'No active flakes.');
-    else throw new CliError(1, '--format must be table or json');
+    else if (options.format === 'table') {
+      console.log(renderFlakesReport({
+        repo: config.repo,
+        gatewayUrl: config.gatewayUrl,
+        items: result.items,
+      }, createPalette(Boolean(process.stdout.isTTY))));
+    } else throw new CliError(1, '--format must be table or json');
   });
 program.command('quarantine <testId>').description('add, remove, or list quarantine state')
   .option('--action <action>', 'add, remove, or list', 'add')
   .option('--reason <reason>', 'audit reason')
-  .action(async (testId: string, options: { action: string; reason?: string }) => {
-    const api = client(); const config = loadConfig();
-    if (options.action === 'list') { const result = await api.flakes(); console.log(JSON.stringify(result.items.filter((item) => item.testId === testId), null, 2)); return; }
+  .option('--json', 'output raw JSON')
+  .action(async (testId: string, options: { action: string; reason?: string; json?: boolean }) => {
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    if (options.action === 'list') {
+      const result = await api.flakes();
+      const matching = result.items.filter((item) => item.testId === testId);
+      if (options.json) {
+        console.log(JSON.stringify(matching, null, 2));
+      } else {
+        console.log(renderQuarantineListReport({
+          repo: config.repo,
+          gatewayUrl: config.gatewayUrl,
+          testId,
+          items: matching,
+        }, createPalette(Boolean(process.stdout.isTTY))));
+      }
+      return;
+    }
     if (!['add', 'remove'].includes(options.action)) throw new CliError(1, '--action must be add, remove, or list');
-    await api.request('/api/quarantine', { method: 'POST', body: JSON.stringify({ testId, state: options.action === 'add', reason: options.reason }), headers: { 'Content-Type': 'application/json' } });
-    console.log(`${testId}: ${options.action === 'add' ? 'quarantined' : 'removed from quarantine'}`);
+    const action = options.action as 'add' | 'remove';
+    await api.request('/api/quarantine', { method: 'POST', body: JSON.stringify({ testId, state: action === 'add', reason: options.reason }), headers: { 'Content-Type': 'application/json' } });
+    if (options.json) {
+      console.log(JSON.stringify({ ok: true, testId, action, ...(options.reason ? { reason: options.reason } : {}) }, null, 2));
+    } else {
+      console.log(renderQuarantineActionReport({
+        repo: config.repo,
+        testId,
+        action,
+        reason: options.reason,
+      }, createPalette(Boolean(process.stdout.isTTY))));
+    }
   });
 program.command('export').description('export active flakes')
   .requiredOption('--target <target>', 'csv, json, or markdown')
@@ -412,22 +457,7 @@ program.command('export').description('export active flakes')
     const content = options.target === 'csv' ? asCsv(result.items) : options.target === 'markdown' ? asMarkdown(result.items) : options.target === 'json' ? JSON.stringify(result.items, null, 2) : (() => { throw new CliError(1, '--target must be csv, json, or markdown'); })();
     if (options.output) writeFileSync(resolve(cwd(), options.output), `${content}\n`); else console.log(content);
   });
-type HealthService = {
-  id?: string;
-  name: string;
-  component?: string;
-  type?: string;
-  probe?: string;
-  capability?: string;
-  state?: 'fulfilled' | 'rejected';
-  status: 'ok' | 'error';
-  healthy?: boolean;
-  httpStatus?: number;
-  durationMs?: number;
-  checkedAt?: string;
-  detail?: string;
-  error?: string;
-};
+type HealthService = DoctorServiceCheck;
 type HealthCheckResponse = {
   status: string;
   gateway?: string;
@@ -549,62 +579,21 @@ program.command('doctor')
         ...(healthError ? { gatewayError: healthError } : {}),
       }, null, 2));
     } else {
-      console.log('\x1b[1m\x1b[36m🩺 FlakeCheck Doctor Diagnostics\x1b[0m\n');
-      console.log('\x1b[1m[Local Configuration]\x1b[0m');
-      if (fileConfig) {
-        console.log(`  \x1b[32m✔\x1b[0m Config file: ${basename(configPath)} (loaded)`);
-      } else {
-        console.log(`  \x1b[36mℹ\x1b[0m Config file: ${basename(configPath)} not found (using CLI flags)`);
-      }
-      console.log(`  \x1b[32m✔\x1b[0m Gateway URL: ${gatewayUrl}`);
-      if (repo) {
-        console.log(`  \x1b[32m✔\x1b[0m Repository: ${repo}`);
-      }
-      if (token) {
-        console.log(`  \x1b[32m✔\x1b[0m API Token: ${token.slice(0, 6)}...${token.slice(-4)}`);
-      }
-      if (git.commitSha || git.branch) {
-        console.log(`  \x1b[32m✔\x1b[0m Git Context: branch=${git.branch ?? 'detached'} commit=${git.commitSha ? git.commitSha.slice(0, 7) : 'n/a'}`);
-      }
-
-      console.log('\n\x1b[1m[Repository Authentication]\x1b[0m');
-      if (!hasRepoCredentials) {
-        console.log('  \x1b[36mℹ\x1b[0m Skipped (pass --repo & --token or run "flakecheck init" to verify repo access)');
-      } else if (repoAuthOk) {
-        console.log(`  \x1b[32m✔\x1b[0m Verified token access for ${repo}`);
-      } else {
-        console.log(`  \x1b[33m!\x1b[0m Repository access check: ${repoAuthError}`);
-      }
-
-      console.log('\n\x1b[1m[Gateway & Backend Service Checks]\x1b[0m');
-      if (healthError) {
-        console.log(`  \x1b[31m✖\x1b[0m Gateway unreachable: ${healthError}`);
-      } else {
-        const edgeInfo = health?.edge?.colo ? ` [Edge: ${health.edge.colo} · ${health.edge.protocol ?? 'HTTP/2'}]` : '';
-        console.log(`  \x1b[32m✔\x1b[0m Gateway Service: Healthy${edgeInfo}`);
-        for (const c of checks) {
-          const latency = c.durationMs !== undefined ? ` (${c.durationMs}ms)` : '';
-          const comp = c.component ? ` [${c.component}]` : '';
-          const stateBadge = (c.state ?? (c.status === 'ok' ? 'fulfilled' : 'rejected')).toUpperCase();
-          if (c.status === 'ok') {
-            console.log(`  \x1b[32m✔\x1b[0m ${c.name}${comp}: ${stateBadge}${latency}`);
-            if (c.probe || c.detail) {
-              console.log(`      \x1b[90m↳ ${c.detail ?? c.probe}\x1b[0m`);
-            }
-          } else {
-            console.log(`  \x1b[31m✖\x1b[0m ${c.name}${comp}: ${stateBadge}${latency}${c.error ? ` - ${c.error}` : ''}`);
-          }
-        }
-      }
-
-      console.log('\n\x1b[1m[Status Verdict]\x1b[0m');
-      if (overallHealthy && (repoAuthOk || !hasRepoCredentials)) {
-        console.log('  \x1b[32m✔ All checked systems and services are operational.\x1b[0m\n');
-      } else if (overallHealthy) {
-        console.log('  \x1b[33m! Services are healthy, but repository token verification requires attention.\x1b[0m\n');
-      } else {
-        console.log('  \x1b[31m✖ Gateway health is degraded or unreachable.\x1b[0m\n');
-      }
+      console.log(renderDoctorReport({
+        configFile: basename(configPath),
+        configLoaded: Boolean(fileConfig),
+        gatewayUrl,
+        repo,
+        token,
+        git,
+        hasRepoCredentials,
+        repoAuthOk,
+        repoAuthError,
+        overallHealthy,
+        healthError,
+        edge: health?.edge ?? null,
+        checks,
+      }, createPalette(Boolean(process.stdout.isTTY))));
     }
 
     if (!overallHealthy) throw new CliError(1, 'Gateway health is degraded');
