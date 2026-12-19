@@ -22,7 +22,9 @@ import {
   type LocalOutput,
 } from './local-report.js';
 import {
+  aggregateTestsCatalog,
   filterFlakeItems,
+  filterTestsCatalog,
   renderDoctorReport,
   renderFlakesReport,
   renderIngestReport,
@@ -31,10 +33,15 @@ import {
   renderQuarantineListReport,
   renderRemoteAnalysisReport,
   renderStatusReport,
+  renderTestsReport,
+  resolveTestTargetFromCatalog,
   type DoctorServiceCheck,
   type IngestFileResult,
   type RemoteAnalysisResponse,
   type RemoteSummaryResponse,
+  type RunAllResponse,
+  type TestCatalogEntry,
+  type TestStatusFilter,
   type TestTimelineEntry,
 } from './remote-report.js';
 import { createPalette, renderError, renderHeader, type Palette } from './terminal.js';
@@ -89,6 +96,56 @@ const parseScoreInt = (value: string): number => {
   if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) throw new InvalidArgumentError('score must be between 0 and 100');
   return parsed;
 };
+const validTestStatus = (value: string): TestStatusFilter => {
+  if (value === 'all' || value === 'failed' || value === 'flaky') return value;
+  throw new InvalidArgumentError('status must be all, failed, or flaky');
+};
+
+async function fetchTestCatalog(api: GatewayClient): Promise<TestCatalogEntry[]> {
+  try {
+    const res = await api.request<RunAllResponse>('/api/runs/all');
+    return aggregateTestsCatalog(res.attempts ?? []);
+  } catch {
+    try {
+      const flakes = await api.flakes();
+      return aggregateTestsCatalog(flakes.items.map((item, idx) => ({
+        id: `${item.testId ?? idx}`,
+        runId: item.runId ?? 'unknown',
+        testId: item.testId ?? `unknown-${idx}`,
+        attemptNumber: 1,
+        status: 'FAILED',
+        durationMs: 0,
+        ...(item.testName ? { testName: item.testName } : {}),
+        ...(item.filePath ? { filePath: item.filePath } : {}),
+        ...(item.suiteName ? { suiteName: item.suiteName } : {}),
+        ...(item.category ? { classification: { category: item.category } } : {}),
+      })));
+    } catch {
+      return [];
+    }
+  }
+}
+
+async function resolveTestTarget(api: GatewayClient, query: string): Promise<{ testId: string; entry?: TestCatalogEntry }> {
+  const trimmed = query.trim();
+  const catalog = await fetchTestCatalog(api);
+  const resolved = resolveTestTargetFromCatalog(trimmed, catalog);
+  if (resolved.kind === 'resolved') return { testId: resolved.testId, entry: resolved.entry };
+  if (resolved.kind === 'ambiguous') {
+    const preview = resolved.matches
+      .slice(0, 8)
+      .map((entry) => `${entry.testId.slice(0, 12)}  ${entry.displayName}  (${entry.filePath})`)
+      .join('\n');
+    const more = resolved.matches.length > 8 ? `\n...and ${resolved.matches.length - 8} more.` : '';
+    throw new CliError(
+      1,
+      `Multiple tests matched "${trimmed}" (${resolved.matches.length} candidates)`,
+      `Pass a longer ID prefix or exact test name:\n${preview}${more}`,
+    );
+  }
+  if (!/\s/.test(trimmed)) return { testId: trimmed };
+  throw new CliError(1, `No test matched "${trimmed}"`, 'Run "flakecheck tests" to list available tests and IDs.');
+}
 
 function getCliVersion(): string {
   try {
@@ -738,27 +795,58 @@ program.command('status').description('show a repository reliability snapshot wi
     }, activePalette(stdout.isTTY)));
   });
 
-program.command('inspect <testId>').description('inspect attempt timeline, sparkline history, and forensics for a test')
-  .option('--limit <count>', 'maximum attempts to display', parsePositiveInt, 15)
+program.command('tests').description('list and search all ingested tests with their IDs')
+  .option('-s, --search <query>', 'filter by test ID, name, suite, or file path')
+  .option('--status <status>', 'filter by status: all, failed, or flaky', validTestStatus, 'all')
+  .option('--limit <count>', 'maximum rows to display', parsePositiveInt, 30)
+  .option('--full-id', 'display full test IDs instead of 12-character prefixes')
   .option('--json', 'output raw JSON')
-  .action(async (testId: string, options: { limit: number; json?: boolean }) => {
+  .action(async (options: { search?: string; status: TestStatusFilter; limit: number; fullId?: boolean; json?: boolean }) => {
     const config = loadConfig();
     const api = new GatewayClient(config);
+    const catalog = await fetchTestCatalog(api);
+    const filtered = filterTestsCatalog(catalog, {
+      search: options.search,
+      status: options.status,
+      limit: options.limit,
+    });
+    if (options.json) {
+      console.log(JSON.stringify(filtered.items, null, 2));
+      return;
+    }
+    console.log(renderTestsReport({
+      repo: config.repo,
+      gatewayUrl: config.gatewayUrl,
+      items: filtered.items,
+      totalBeforeFilter: filtered.totalBeforeFilter,
+      filterSummary: filtered.filterSummary,
+      fullId: options.fullId,
+    }, activePalette(stdout.isTTY)));
+  });
+
+program.command('inspect <test>').description('inspect attempt timeline, sparkline history, and forensics (accepts ID, prefix, or name)')
+  .option('--limit <count>', 'maximum attempts to display', parsePositiveInt, 15)
+  .option('--json', 'output raw JSON')
+  .action(async (query: string, options: { limit: number; json?: boolean }) => {
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    const target = await resolveTestTarget(api, query);
     const [timelineRes, flakesSettled] = await Promise.all([
-      api.request<{ testId: string; timeline: TestTimelineEntry[] }>(`/api/tests/${encodeURIComponent(testId)}`),
+      api.request<{ testId: string; timeline: TestTimelineEntry[] }>(`/api/tests/${encodeURIComponent(target.testId)}`),
       api.flakes().catch(() => null),
     ]);
     if (options.json) {
       console.log(JSON.stringify(timelineRes, null, 2));
       return;
     }
-    const matchingFlake = flakesSettled?.items.find((item) => item.testId === testId) ?? null;
+    const matchingFlake = flakesSettled?.items.find((item) => item.testId === target.testId) ?? null;
     console.log(renderInspectReport({
       repo: config.repo,
       gatewayUrl: config.gatewayUrl,
-      testId,
+      testId: target.testId,
       timeline: timelineRes.timeline,
       flake: matchingFlake,
+      testMeta: target.entry ? { displayName: target.entry.displayName, filePath: target.entry.filePath } : undefined,
       limit: options.limit,
     }, activePalette(stdout.isTTY)));
   });
@@ -794,13 +882,15 @@ program.command('flakes').description('list and filter active flaky tests')
     }
   });
 
-program.command('quarantine <testId>').description('add, remove, or list quarantine state')
+program.command('quarantine <test>').description('add, remove, or list quarantine state (accepts ID, prefix, or name)')
   .option('--action <action>', 'add, remove, or list', 'add')
   .option('--reason <reason>', 'audit reason')
   .option('--json', 'output raw JSON')
-  .action(async (testId: string, options: { action: string; reason?: string; json?: boolean }) => {
+  .action(async (query: string, options: { action: string; reason?: string; json?: boolean }) => {
     const config = loadConfig();
     const api = new GatewayClient(config);
+    const target = await resolveTestTarget(api, query);
+    const testId = target.testId;
     if (options.action === 'list') {
       const result = await api.flakes();
       const matching = result.items.filter((item) => item.testId === testId);
@@ -1031,9 +1121,10 @@ program.addHelpText('after', [
   '',
   'Triage & Forensics:',
   '  flakecheck status                                     health snapshot without re-analyzing',
+  '  flakecheck tests --search <query>                     list & search all tests with IDs',
   '  flakecheck flakes --category PROVEN_FLAKE             filter active flaky tests',
-  '  flakecheck inspect <testId>                           attempt timeline, sparkline & remediation',
-  '  flakecheck quarantine <testId> --action add           quarantine a flaky test',
+  '  flakecheck inspect <id-or-name>                       attempt timeline, sparkline & remediation',
+  '  flakecheck quarantine <id-or-name> --action add       quarantine a flaky test',
   '',
   `Configuration: ${CONFIG_FILENAME} (discovered upward from current directory; override with --config)`,
   '',

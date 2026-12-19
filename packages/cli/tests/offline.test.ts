@@ -300,9 +300,16 @@ describe('v0.3.0 CLI ergonomics', () => {
     const emptyDir = createTempDir();
     const res = runCli(['--help'], emptyDir);
     expect(res.status).toBe(0);
-    for (const cmd of ['check', 'status', 'inspect', 'demo', 'analyze', 'flakes', 'init']) {
+    for (const cmd of ['check', 'status', 'tests', 'inspect', 'demo', 'analyze', 'flakes', 'init']) {
       expect(res.stdout).toContain(cmd);
     }
+  });
+
+  it('reports version 0.2.4', () => {
+    const emptyDir = createTempDir();
+    const res = runCli(['--version'], emptyDir);
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe('0.2.4');
   });
 
   it('discovers .flakecheckrc.json in parent directories', () => {

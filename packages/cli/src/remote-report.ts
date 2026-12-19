@@ -292,8 +292,9 @@ function renderFlakesTableSection(flakes: readonly ParsedFlake[], p: Palette): s
       ? `${formatPercent(flake.confidenceLow)}–${formatPercent(flake.confidenceHigh)}`
       : '-';
     return [
-      { text: truncate(flake.displayName, 40) },
-      { text: truncate(flake.filePath, 28) },
+      { text: flake.testId.slice(0, 12), color: 'cyan' },
+      { text: truncate(flake.displayName, 36) },
+      { text: truncate(flake.filePath, 24) },
       { text: flake.category, color: categoryColor(flake.category) },
       { text: flake.rootCause },
       { text: failedText },
@@ -304,6 +305,7 @@ function renderFlakesTableSection(flakes: readonly ParsedFlake[], p: Palette): s
   return [
     p.paint('bold', '  Detected Flaky Tests'),
     renderTable([
+      { header: 'ID' },
       { header: 'TEST' },
       { header: 'FILE' },
       { header: 'CLASSIFICATION' },
@@ -762,6 +764,7 @@ export interface InspectReportInput {
   readonly testId: string;
   readonly timeline: readonly TestTimelineEntry[];
   readonly flake?: RemoteFlakeItem | null;
+  readonly testMeta?: { readonly displayName: string; readonly filePath: string } | undefined;
   readonly limit: number;
 }
 
@@ -810,10 +813,10 @@ export function renderInspectReport(input: InspectReportInput, palette: Palette 
 
   const label = (text: string) => p.paint('cyan', text.padEnd(16));
   lines.push(p.paint('bold', '  Summary'));
-  if (parsedFlake) {
-    lines.push(`  ${label('Test')}${parsedFlake.displayName}`);
-    lines.push(`  ${label('File')}${parsedFlake.filePath}`);
-  }
+  const displayName = parsedFlake?.displayName ?? input.testMeta?.displayName;
+  const filePath = parsedFlake?.filePath ?? input.testMeta?.filePath;
+  if (displayName) lines.push(`  ${label('Test')}${displayName}`);
+  if (filePath) lines.push(`  ${label('File')}${filePath}`);
   lines.push(`  ${label('Classification')}${p.paint(categoryColor(category), category)} · root cause: ${rootCause}`);
   lines.push(`  ${label('Attempts')}${p.paint('green', `${passedCount} passed`)} · ${p.paint(failedCount > 0 ? 'red' : 'gray', `${failedCount} failed`)} · ${p.paint('gray', `${skippedCount} skipped`)} (avg ${formatDuration(avgDurationMs)})`);
   // Chronological sparkline: timeline API returns newest→oldest, so reverse for oldest→newest.
@@ -858,6 +861,242 @@ export function renderInspectReport(input: InspectReportInput, palette: Palette 
     lines.push(`${p.paint('bold', 'Quarantine:')} ${p.paint('cyan', `flakecheck quarantine ${testId} --action add --reason "${category}: ${rootCause}"`)}`);
   }
   lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', gatewayUrl)}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Tests Catalog ───────────────────────────── */
+
+export interface RunAllAttempt {
+  readonly id: string;
+  readonly runId: string;
+  readonly testId: string;
+  readonly attemptNumber: number;
+  readonly status: string;
+  readonly durationMs: number;
+  readonly testName?: string;
+  readonly filePath?: string;
+  readonly suiteName?: string;
+  readonly classification?: { readonly category?: string; readonly confidence?: number } | null;
+}
+
+export interface RunAllResponse {
+  readonly attempts?: readonly RunAllAttempt[];
+}
+
+export interface TestCatalogEntry {
+  readonly testId: string;
+  readonly filePath: string;
+  readonly suiteName: string;
+  readonly testName: string;
+  readonly displayName: string;
+  readonly category: string;
+  readonly passedCount: number;
+  readonly failedCount: number;
+  readonly skippedCount: number;
+  readonly totalAttempts: number;
+  readonly avgDurationMs: number;
+  readonly isFlaky: boolean;
+}
+
+export type TestStatusFilter = 'all' | 'failed' | 'flaky';
+
+export interface TestCatalogFilterOptions {
+  readonly search?: string | undefined;
+  readonly status?: TestStatusFilter | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface TestCatalogFilterResult {
+  readonly items: TestCatalogEntry[];
+  readonly totalBeforeFilter: number;
+  readonly filterSummary?: string | undefined;
+}
+
+export function aggregateTestsCatalog(attempts: readonly RunAllAttempt[]): TestCatalogEntry[] {
+  const grouped = new Map<string, RunAllAttempt[]>();
+  for (const attempt of attempts) {
+    const existing = grouped.get(attempt.testId);
+    if (existing) existing.push(attempt);
+    else grouped.set(attempt.testId, [attempt]);
+  }
+
+  const entries: TestCatalogEntry[] = [];
+  for (const [testId, group] of grouped) {
+    const first = group[0];
+    if (!first) continue;
+    const suiteName = asNonEmptyString(first.suiteName) ?? '';
+    const testName = asNonEmptyString(first.testName) ?? testId;
+    const filePath = asNonEmptyString(first.filePath) ?? '-';
+    const displayName = suiteName ? `${suiteName} › ${testName}` : testName;
+    let passedCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+    let durationSum = 0;
+    let classifiedCategory: string | undefined;
+    for (const attempt of group) {
+      const status = normalizeStatus(attempt.status);
+      if (status === 'PASSED') passedCount += 1;
+      else if (status === 'FAILED') failedCount += 1;
+      else skippedCount += 1;
+      durationSum += Math.max(0, attempt.durationMs);
+      if (!classifiedCategory && attempt.classification?.category) {
+        classifiedCategory = attempt.classification.category;
+      }
+    }
+    const category = classifiedCategory ?? (passedCount > 0 && failedCount > 0 ? 'SUSPECTED_FLAKE' : failedCount > 0 ? 'STABLE_FAILURE' : 'STABLE');
+    const isFlaky = FLAKY_CATEGORIES.has(category) || (passedCount > 0 && failedCount > 0);
+    entries.push({
+      testId,
+      filePath,
+      suiteName,
+      testName,
+      displayName,
+      category,
+      passedCount,
+      failedCount,
+      skippedCount,
+      totalAttempts: group.length,
+      avgDurationMs: Math.round(durationSum / group.length),
+      isFlaky,
+    });
+  }
+
+  return entries.sort((a, b) =>
+    Number(b.isFlaky) - Number(a.isFlaky)
+    || Number(b.failedCount > 0) - Number(a.failedCount > 0)
+    || a.filePath.localeCompare(b.filePath)
+    || a.displayName.localeCompare(b.displayName),
+  );
+}
+
+export function filterTestsCatalog(entries: readonly TestCatalogEntry[], filters: TestCatalogFilterOptions = {}): TestCatalogFilterResult {
+  const totalBeforeFilter = entries.length;
+  const active: string[] = [];
+  let filtered = [...entries];
+
+  if (filters.status === 'flaky') {
+    filtered = filtered.filter((entry) => entry.isFlaky);
+    active.push('status=flaky');
+  } else if (filters.status === 'failed') {
+    filtered = filtered.filter((entry) => entry.failedCount > 0);
+    active.push('status=failed');
+  }
+
+  const query = filters.search?.trim().toLowerCase();
+  if (query) {
+    filtered = filtered.filter((entry) =>
+      entry.testId.toLowerCase().includes(query)
+      || entry.displayName.toLowerCase().includes(query)
+      || entry.filePath.toLowerCase().includes(query)
+      || entry.suiteName.toLowerCase().includes(query)
+      || entry.testName.toLowerCase().includes(query),
+    );
+    active.push(`search="${filters.search?.trim()}"`);
+  }
+
+  if (filters.limit !== undefined && Number.isFinite(filters.limit) && filters.limit > 0) {
+    filtered = filtered.slice(0, filters.limit);
+  }
+
+  return {
+    items: filtered,
+    totalBeforeFilter,
+    ...(active.length > 0 ? { filterSummary: active.join(', ') } : {}),
+  };
+}
+
+export type ResolveTargetResult =
+  | { readonly kind: 'resolved'; readonly testId: string; readonly entry: TestCatalogEntry }
+  | { readonly kind: 'ambiguous'; readonly matches: readonly TestCatalogEntry[] }
+  | { readonly kind: 'not_found' };
+
+/** Resolves a full testId, unique ID prefix, or unique name/file substring against the catalog. */
+export function resolveTestTargetFromCatalog(query: string, entries: readonly TestCatalogEntry[]): ResolveTargetResult {
+  const trimmed = query.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed) return { kind: 'not_found' };
+
+  const exact = entries.find((entry) => entry.testId === trimmed);
+  if (exact) return { kind: 'resolved', testId: exact.testId, entry: exact };
+
+  const prefixMatches = entries.filter((entry) => entry.testId.toLowerCase().startsWith(lower));
+  if (prefixMatches.length === 1 && prefixMatches[0]) {
+    return { kind: 'resolved', testId: prefixMatches[0].testId, entry: prefixMatches[0] };
+  }
+  if (prefixMatches.length > 1) return { kind: 'ambiguous', matches: prefixMatches };
+
+  const nameMatches = entries.filter((entry) =>
+    entry.displayName.toLowerCase().includes(lower)
+    || entry.testName.toLowerCase().includes(lower)
+    || entry.filePath.toLowerCase().includes(lower),
+  );
+  if (nameMatches.length === 1 && nameMatches[0]) {
+    return { kind: 'resolved', testId: nameMatches[0].testId, entry: nameMatches[0] };
+  }
+  if (nameMatches.length > 1) return { kind: 'ambiguous', matches: nameMatches };
+
+  return { kind: 'not_found' };
+}
+
+export interface TestsReportInput {
+  readonly repo: string;
+  readonly gatewayUrl: string;
+  readonly items: readonly TestCatalogEntry[];
+  readonly totalBeforeFilter: number;
+  readonly filterSummary?: string | undefined;
+  readonly fullId?: boolean | undefined;
+}
+
+export function renderTestsReport(input: TestsReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const countText = input.items.length === input.totalBeforeFilter
+    ? `${input.items.length} test(s)`
+    : `${input.items.length} of ${input.totalBeforeFilter} test(s)`;
+  const filterSuffix = input.filterSummary ? ` (${input.filterSummary})` : '';
+  const lines: string[] = [
+    '',
+    renderHeader('📋', 'FlakeCheck Tests', `${input.repo} · ${countText}${filterSuffix}`, p),
+    '',
+  ];
+
+  if (input.items.length === 0) {
+    if (input.filterSummary) {
+      lines.push(`  ${p.paint('cyan', 'ℹ')} No tests matched (${input.filterSummary}).`);
+    } else {
+      lines.push(`  ${p.paint('cyan', 'ℹ')} No tests ingested yet for ${input.repo}.`);
+    }
+    lines.push('');
+    lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', input.gatewayUrl)}`);
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  const rows: TableCell[][] = input.items.map((entry) => [
+    { text: input.fullId ? entry.testId : entry.testId.slice(0, 12), color: 'cyan' },
+    { text: truncate(entry.displayName, 38) },
+    { text: truncate(entry.filePath, 26) },
+    { text: entry.category, color: categoryColor(entry.category) },
+    { text: `${entry.passedCount}/${entry.failedCount}`, color: entry.failedCount > 0 ? 'yellow' : 'green' },
+    { text: formatDuration(entry.avgDurationMs) },
+  ]);
+
+  lines.push(renderTable([
+    { header: 'ID' },
+    { header: 'TEST' },
+    { header: 'FILE' },
+    { header: 'CATEGORY' },
+    { header: 'PASS/FAIL', align: 'right' },
+    { header: 'AVG', align: 'right' },
+  ], rows, p));
+  lines.push('');
+  if (input.totalBeforeFilter > input.items.length && !input.filterSummary) {
+    lines.push(p.paint('gray', `  Showing ${input.items.length} of ${input.totalBeforeFilter} tests. Use --search <query> or --limit <n> to narrow down.`));
+    lines.push('');
+  }
+  lines.push(`${p.paint('bold', 'Inspect a test:')}  ${p.paint('cyan', 'flakecheck inspect <id-or-name>')}`);
+  lines.push(`${p.paint('bold', 'Quarantine:')}      ${p.paint('cyan', 'flakecheck quarantine <id-or-name> --action add')}`);
+  lines.push(`${p.paint('bold', 'Dashboard:')}       ${p.paint('cyan', input.gatewayUrl)}`);
   lines.push('');
   return lines.join('\n');
 }

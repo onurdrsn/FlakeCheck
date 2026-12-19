@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  aggregateTestsCatalog,
   filterFlakeItems,
+  filterTestsCatalog,
   renderDoctorReport,
   renderFlakesReport,
   renderIngestReport,
@@ -9,6 +11,8 @@ import {
   renderQuarantineListReport,
   renderRemoteAnalysisReport,
   renderStatusReport,
+  renderTestsReport,
+  resolveTestTargetFromCatalog,
 } from '../src/remote-report.js';
 import { createPalette, renderBar, renderError, renderSparkline, renderTable } from '../src/terminal.js';
 
@@ -115,6 +119,7 @@ describe('renderRemoteAnalysisReport', () => {
     expect(output).toContain('Recent Runs');
     expect(output).toContain('run-abc1');
     expect(output).toContain('Detected Flaky Tests');
+    expect(output).toContain('fc_dup_1');
     expect(output).toContain('WILSON 95% CI');
     expect(output).toContain('4%–42%');
     expect(output).toContain('timing_race');
@@ -527,5 +532,152 @@ describe('terminal visual helpers', () => {
     expect(renderBar(50, 100, 10, 'green', plain)).toBe('█████░░░░░');
     expect(renderSparkline(['PASSED', 'FAILED', 'SKIPPED'], plain)).toBe('✓ ✗ ○');
     expect(renderError('Boom', 'Try again', plain)).toBe('✖ Error: Boom\n  Hint: Try again');
+  });
+});
+
+describe('tests catalog, filtering, and smart target resolution', () => {
+  const sampleAttempts = [
+    {
+      id: 'a1',
+      runId: 'r1',
+      testId: 'aaaa1111222233334444',
+      attemptNumber: 1,
+      status: 'FAILED',
+      durationMs: 1200,
+      testName: 'applies coupon',
+      suiteName: 'checkout',
+      filePath: 'e2e/checkout.spec.ts',
+      classification: { category: 'PROVEN_FLAKE', confidence: 100 },
+    },
+    {
+      id: 'a2',
+      runId: 'r1',
+      testId: 'aaaa1111222233334444',
+      attemptNumber: 2,
+      status: 'PASSED',
+      durationMs: 800,
+      testName: 'applies coupon',
+      suiteName: 'checkout',
+      filePath: 'e2e/checkout.spec.ts',
+    },
+    {
+      id: 'a3',
+      runId: 'r1',
+      testId: 'bbbb1111222233334444',
+      attemptNumber: 1,
+      status: 'FAILED',
+      durationMs: 500,
+      testName: 'rejects expired token',
+      suiteName: 'auth',
+      filePath: 'src/auth.test.ts',
+    },
+    {
+      id: 'a4',
+      runId: 'r1',
+      testId: 'cccc1111222233334444',
+      attemptNumber: 1,
+      status: 'PASSED',
+      durationMs: 25,
+      testName: 'formats currency',
+      suiteName: 'utils',
+      filePath: 'src/currency.test.ts',
+    },
+  ];
+
+  it('aggregates, filters, and renders tests table with IDs (short and full)', () => {
+    const catalog = aggregateTestsCatalog(sampleAttempts);
+    expect(catalog).toHaveLength(3);
+    // Flaky first, then failed, then stable.
+    expect(catalog.map((c) => c.testId)).toEqual([
+      'aaaa1111222233334444',
+      'bbbb1111222233334444',
+      'cccc1111222233334444',
+    ]);
+    expect(catalog[0]?.avgDurationMs).toBe(1000);
+    expect(catalog[0]?.isFlaky).toBe(true);
+
+    const flakyOnly = filterTestsCatalog(catalog, { status: 'flaky' });
+    expect(flakyOnly.items).toHaveLength(1);
+    expect(flakyOnly.filterSummary).toBe('status=flaky');
+
+    const failedOnly = filterTestsCatalog(catalog, { status: 'failed' });
+    expect(failedOnly.items).toHaveLength(2);
+
+    const searched = filterTestsCatalog(catalog, { search: 'currency' });
+    expect(searched.items.map((i) => i.testId)).toEqual(['cccc1111222233334444']);
+
+    const tableShort = renderTestsReport({
+      repo: 'onurdrsn/ATS-Analyzer',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      items: catalog,
+      totalBeforeFilter: catalog.length,
+    });
+    expect(tableShort).toContain('FlakeCheck Tests');
+    expect(tableShort).toContain('aaaa11112222');
+    expect(tableShort).not.toContain('aaaa1111222233334444');
+    expect(tableShort).toContain('flakecheck inspect <id-or-name>');
+
+    const tableFull = renderTestsReport({
+      repo: 'onurdrsn/ATS-Analyzer',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      items: catalog,
+      totalBeforeFilter: catalog.length,
+      fullId: true,
+    });
+    expect(tableFull).toContain('aaaa1111222233334444');
+
+    const empty = renderTestsReport({
+      repo: 'onurdrsn/ATS-Analyzer',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      items: [],
+      totalBeforeFilter: 3,
+      filterSummary: 'search="nope"',
+    });
+    expect(empty).toContain('No tests matched (search="nope").');
+  });
+
+  it('resolves exact ID, unique prefix, ambiguous prefix, unique name, ambiguous name, and not found', () => {
+    const catalog = aggregateTestsCatalog(sampleAttempts);
+
+    expect(resolveTestTargetFromCatalog('aaaa1111222233334444', catalog)).toMatchObject({
+      kind: 'resolved',
+      testId: 'aaaa1111222233334444',
+    });
+    expect(resolveTestTargetFromCatalog('bbbb1111', catalog)).toMatchObject({
+      kind: 'resolved',
+      testId: 'bbbb1111222233334444',
+    });
+    expect(resolveTestTargetFromCatalog('applies coupon', catalog)).toMatchObject({
+      kind: 'resolved',
+      testId: 'aaaa1111222233334444',
+    });
+    // Both auth and currency live under src/
+    expect(resolveTestTargetFromCatalog('src/', catalog)).toMatchObject({ kind: 'ambiguous' });
+    // Shared test name suffix/substring prefix test
+    const dupPrefixCatalog = aggregateTestsCatalog([
+      ...sampleAttempts,
+      { id: 'a5', runId: 'r1', testId: 'aaaa99990000', attemptNumber: 1, status: 'PASSED', durationMs: 10, testName: 'dup', filePath: 'a.ts' },
+    ]);
+    expect(resolveTestTargetFromCatalog('aaaa', dupPrefixCatalog)).toMatchObject({ kind: 'ambiguous' });
+    expect(resolveTestTargetFromCatalog('nonexistent', catalog)).toEqual({ kind: 'not_found' });
+  });
+
+  it('renders testMeta in inspect report for non-flake tests', () => {
+    const output = renderInspectReport({
+      repo: 'onurdrsn/ATS-Analyzer',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      testId: 'cccc1111222233334444',
+      testMeta: { displayName: 'utils › formats currency', filePath: 'src/currency.test.ts' },
+      limit: 15,
+      timeline: [
+        {
+          attempt: { id: 'a4', runId: 'r1', testId: 'cccc1111222233334444', attemptNumber: 1, status: 'PASSED', durationMs: 25 },
+          run: { id: 'r1-12345', branch: 'master', commitSha: '933bca6' },
+        },
+      ],
+    });
+    expect(output).toContain('utils › formats currency');
+    expect(output).toContain('src/currency.test.ts');
+    expect(output).toContain('STABLE');
   });
 });
