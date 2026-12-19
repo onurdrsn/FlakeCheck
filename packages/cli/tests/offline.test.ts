@@ -305,11 +305,11 @@ describe('v0.3.0 CLI ergonomics', () => {
     }
   });
 
-  it('reports version 0.2.4', () => {
+  it('reports version 0.3.1', () => {
     const emptyDir = createTempDir();
     const res = runCli(['--version'], emptyDir);
     expect(res.status).toBe(0);
-    expect(res.stdout.trim()).toBe('0.2.4');
+    expect(res.stdout.trim()).toBe('0.3.1');
   });
 
   it('discovers .flakecheckrc.json in parent directories', () => {
