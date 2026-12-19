@@ -20,6 +20,11 @@ import {
   type LocalFormat,
   type LocalOutput,
 } from './local-report.js';
+import {
+  renderRemoteAnalysisReport,
+  type RemoteAnalysisResponse,
+  type RemoteSummaryResponse,
+} from './remote-report.js';
 import { createPalette } from './terminal.js';
 
 type Config = { gatewayUrl: string; repo: string; token: string };
@@ -306,17 +311,7 @@ program.command('ingest <files...>').description('stream one or more test report
     }
   });
 
-type AnalysisDetailResponse = {
-  classifiedCount: number;
-  flakesFound: number;
-  cleanCount?: number;
-  runsAnalyzed?: number;
-  attemptsAnalyzed?: number;
-  windowSize?: number;
-  runId?: string;
-  breakdown?: Record<string, number>;
-  latestRun?: { id: string; commitSha: string; createdAt: string } | null;
-};
+type AnalysisDetailResponse = RemoteAnalysisResponse;
 
 /** Offline `analyze --local`: never reads .flakecheckrc.json and never touches the network. */
 function analyzeLocal(inputs: string[], options: AnalyzeOptions): void {
@@ -373,34 +368,20 @@ program.command('analyze [files...]').description('classify the current reposito
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log('\n\x1b[1m\x1b[36m📊 FlakeCheck Analysis Results\x1b[0m');
-      console.log(`  \x1b[36mRepository:\x1b[0m ${config.repo}`);
-      console.log(`  \x1b[36mAnalysis Run ID:\x1b[0m ${result.runId ?? 'latest'}`);
-      console.log(`  \x1b[36mWindow Scope:\x1b[0m ${result.runsAnalyzed ?? result.windowSize ?? options.window} runs analyzed`);
-      if (result.attemptsAnalyzed !== undefined) {
-        console.log(`  \x1b[36mTotal Attempts Evaluated:\x1b[0m ${result.attemptsAnalyzed}`);
-      }
-
-      console.log('\n\x1b[1m[Classification Breakdown]\x1b[0m');
-      console.log(`  Total Tests Evaluated: \x1b[1m${result.classifiedCount}\x1b[0m`);
-      console.log(`  Stable / Clean Tests:  \x1b[32m${result.cleanCount ?? Math.max(0, result.classifiedCount - result.flakesFound)}\x1b[0m`);
-      console.log(`  Flakes Detected:       ${result.flakesFound > 0 ? `\x1b[31m${result.flakesFound}\x1b[0m` : `\x1b[32m0\x1b[0m`}`);
-
-      if (result.breakdown && Object.keys(result.breakdown).length > 0) {
-        console.log('\n\x1b[1m[Category Distribution]\x1b[0m');
-        for (const [category, count] of Object.entries(result.breakdown)) {
-          const isFlaky = ['PROVEN_FLAKE', 'ENVIRONMENT_SENSITIVE', 'SUSPECTED_FLAKE'].includes(category);
-          const color = isFlaky ? '\x1b[33m' : '\x1b[32m';
-          console.log(`  ${color}•\x1b[0m ${category.padEnd(25)}: ${count}`);
-        }
-      }
-
-      console.log('\n\x1b[1m[Verdict]\x1b[0m');
-      if (result.flakesFound === 0) {
-        console.log('  \x1b[32m✔ All evaluated tests in this window are deterministic and stable.\x1b[0m\n');
-      } else {
-        console.log(`  \x1b[31m✖ ${result.flakesFound} flaky test(s) detected. Run "flakecheck flakes" to inspect details.\x1b[0m\n`);
-      }
+      const [summarySettled, flakesSettled] = await Promise.allSettled([
+        api.request<RemoteSummaryResponse>('/api/summary'),
+        api.flakes(),
+      ]);
+      const summary = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
+      const flakes = flakesSettled.status === 'fulfilled' ? flakesSettled.value.items : [];
+      console.log(renderRemoteAnalysisReport({
+        repo: config.repo,
+        gatewayUrl: config.gatewayUrl,
+        window: options.window,
+        analysis: result,
+        summary,
+        flakes,
+      }, createPalette(Boolean(process.stdout.isTTY))));
     }
 
     if (options.failOnFlake && result.flakesFound > 0) throw new CliError(2, `${result.flakesFound} flakes found`);
