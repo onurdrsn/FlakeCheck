@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Surefire-style report with retries, nested suites, skips and CDATA -->
+<testsuites name="checkout-service">
+  <testsuite name="CheckoutTests" file="src/test/CheckoutTest.java" tests="4">
+    <testsuite name="Nested" tests="1">
+      <testcase classname="CheckoutTests.Nested" name="nested passes" time="0.5"/>
+    </testsuite>
+    <testcase classname="CheckoutTests" name="applies coupon" time="2.5">
+      <flakyFailure message="Timeout 5000ms exceeded" type="TimeoutError"><![CDATA[waiting for locator('#coupon') & retry]]></flakyFailure>
+    </testcase>
+    <testcase classname="CheckoutTests" name="charges card" time="1.25">
+      <failure message="connect ECONNREFUSED 127.0.0.1:5432">stack &lt;trace&gt;</failure>
+    </testcase>
+    <testcase classname="CheckoutTests" name="legacy flow" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>

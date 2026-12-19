@@ -25,6 +25,11 @@ jobs:
         run: pnpm test
       - name: Build all packages & workers
         run: pnpm build
+      - name: Verify offline CLI commands (demo & --local)
+        run: |
+          REPO_DIR="$PWD"
+          (cd /tmp && node "$REPO_DIR/packages/cli/dist/index.js" demo > /dev/null)
+          (cd /tmp && node "$REPO_DIR/packages/cli/dist/index.js" analyze "$REPO_DIR/services/ingestion-service/tests/fixtures/junit.xml" --local --format junit > /dev/null)
       - name: Verify cron-job.org sync script (dry-run)
         env:
           FLAKECHECK_BASE_URL: https://flakecheck.onurd.com.tr

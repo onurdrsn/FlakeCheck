@@ -1,29 +1,54 @@
 #!/usr/bin/env node
 import { appendFileSync, createReadStream, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { cwd, exit } from 'node:process';
 import { Command, InvalidArgumentError } from 'commander';
 import { githubMarkdown } from './report.js';
+import { renderDemoReport, runDemoAnalysis } from './demo.js';
+import {
+  detectFormat,
+  LOCAL_FORMATS,
+  LOCAL_OUTPUTS,
+  parseLocalReport,
+  renderLocalJson,
+  renderLocalMarkdown,
+  renderLocalTable,
+  ReportParseError,
+  summarizeLocal,
+  type LocalAttempt,
+  type LocalFormat,
+  type LocalOutput,
+} from './local-report.js';
+import { createPalette } from './terminal.js';
 
 type Config = { gatewayUrl: string; repo: string; token: string };
 type Flake = { testId?: string; runId?: string; category?: string; confidence?: number; evidence?: Record<string, unknown>; filePath?: string; suiteName?: string; testName?: string };
 type FlakeResponse = { items: Flake[]; page?: number; pageSize?: number };
-type Format = 'junit' | 'ctrf' | 'jest' | 'vitest' | 'playwright' | 'pytest' | 'mocha' | 'go';
+type Format = LocalFormat;
+type AnalyzeOptions = { window: number; failOnFlake?: boolean; json?: boolean; local?: boolean; format?: Format; output: LocalOutput };
 
 class CliError extends Error { constructor(public readonly code: number, message: string) { super(message); } }
 
 const configPath = resolve(cwd(), '.flakecheckrc.json');
 const posixPath = (value: string) => value.replaceAll('\\', '/');
+const displayPath = (file: string) => {
+  const rel = relative(cwd(), file);
+  return posixPath(rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : file);
+};
 const validRepo = (value: string) => {
   if (!/^[^/\s]+\/[^/\s]+$/.test(value)) throw new InvalidArgumentError('repository must be in owner/name format');
   return value;
 };
 const validFormat = (value: string): Format => {
-  if (!['junit', 'ctrf', 'jest', 'vitest', 'playwright', 'pytest', 'mocha', 'go'].includes(value)) {
-    throw new InvalidArgumentError('format must be junit, ctrf, jest, vitest, playwright, pytest, mocha, or go');
-  }
-  return value as Format;
+  const match = LOCAL_FORMATS.find((format) => format === value);
+  if (!match) throw new InvalidArgumentError('format must be junit, ctrf, jest, vitest, playwright, pytest, mocha, or go');
+  return match;
+};
+const validOutput = (value: string): LocalOutput => {
+  const match = LOCAL_OUTPUTS.find((output) => output === value);
+  if (!match) throw new InvalidArgumentError('output must be table, json, or markdown');
+  return match;
 };
 function loadConfig(): Config {
   if (!existsSync(configPath)) throw new CliError(1, `Missing ${basename(configPath)}; run "flakecheck init" first`);
@@ -55,26 +80,35 @@ class GatewayClient {
   flakes(format = 'json') { return this.request<FlakeResponse>(`/api/flakes?page=1&pageSize=100`, { headers: { Accept: format === 'json' ? 'application/json' : 'text/plain' } }); }
 }
 function client() { return new GatewayClient(loadConfig()); }
-function matches(pattern: string, value: string) {
-  const escaped = pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
-  return new RegExp(`^${escaped}$`, 'i').test(posixPath(value));
+function matches(pattern: string, value: string): boolean {
+  const regexSource = pattern.replace(/\*\*\/|\*\*|\*|[.+?^${}()|[\]\\]/g, (token) => {
+    if (token === '**/') return '(?:.*/)?';
+    if (token === '**') return '.*';
+    if (token === '*') return '[^/]*';
+    return `\\${token}`;
+  });
+  return new RegExp(`^${regexSource}$`, 'i').test(posixPath(value));
 }
 function filesFor(input: string): string[] {
   const normalized = posixPath(input);
   if (!normalized.includes('*')) return [resolve(cwd(), input)];
-  const root = resolve(cwd(), dirname(normalized.split('*')[0] || '.'));
-  const suffix = normalized.slice(normalized.indexOf('*'));
+  const prefix = normalized.slice(0, normalized.indexOf('*'));
+  const lastSlash = prefix.lastIndexOf('/');
+  const rootPart = lastSlash === -1 ? '.' : (prefix.slice(0, lastSlash) || '/');
+  const root = resolve(cwd(), rootPart);
+  if (!existsSync(root) || !isDirectory(root)) return [];
+  const relativePattern = normalized.slice(lastSlash + 1);
   const found: string[] = [];
   const walk = (directory: string) => {
     for (const entry of requireDir(directory)) {
       const path = resolve(directory, entry);
       if (entry === 'node_modules' || entry === '.git') continue;
       if (isDirectory(path)) walk(path);
-      else if (matches(suffix, posixPath(path).slice(posixPath(root).length + 1))) found.push(path);
+      else if (matches(relativePattern, posixPath(relative(root, path)))) found.push(path);
     }
   };
   walk(root);
-  return found;
+  return found.sort();
 }
 function requireDir(path: string): string[] { return readdirSync(path); }
 function isDirectory(path: string) { return statSync(path).isDirectory(); }
@@ -284,11 +318,43 @@ type AnalysisDetailResponse = {
   latestRun?: { id: string; commitSha: string; createdAt: string } | null;
 };
 
-program.command('analyze').description('classify the current repository window')
+/** Offline `analyze --local`: never reads .flakecheckrc.json and never touches the network. */
+function analyzeLocal(inputs: string[], options: AnalyzeOptions): void {
+  if (inputs.length === 0) throw new CliError(1, 'Pass a report file or glob, e.g. "flakecheck analyze ./test-results/junit.xml --local"');
+  const files = [...new Set(inputs.flatMap((input) => filesFor(input)))];
+  if (!files.length) throw new CliError(1, `No files matched ${inputs.join(', ')}`);
+  const attempts: LocalAttempt[] = [];
+  const formats = new Set<LocalFormat>();
+  for (const file of files) {
+    if (!existsSync(file) || isDirectory(file)) throw new CliError(1, `Report does not exist: ${posixPath(file)}`);
+    const content = readFileSync(file, 'utf8');
+    try {
+      const format = options.format ?? detectFormat(content, file);
+      formats.add(format);
+      attempts.push(...parseLocalReport(content, format, displayPath(file)));
+    } catch (error) {
+      if (error instanceof ReportParseError) throw new CliError(1, error.message);
+      throw error;
+    }
+  }
+  const summary = summarizeLocal(attempts, files.map(displayPath), [...formats]);
+  const output: LocalOutput = options.json ? 'json' : options.output;
+  if (output === 'json') console.log(renderLocalJson(summary));
+  else if (output === 'markdown') console.log(renderLocalMarkdown(summary));
+  else console.log(renderLocalTable(summary, createPalette(Boolean(process.stdout.isTTY))));
+  if (options.failOnFlake && summary.flaky > 0) throw new CliError(2, `${summary.flaky} flaky test(s) found`);
+}
+
+program.command('analyze [files...]').description('classify the current repository window via the Gateway, or analyze local report files offline with --local')
   .option('--window <runs>', 'window size', (value) => Number.parseInt(value, 10), 30)
   .option('--fail-on-flake', 'exit 2 when flakes are found')
   .option('--json', 'output raw JSON')
-  .action(async (options: { window: number; failOnFlake?: boolean; json?: boolean }) => {
+  .option('--local', 'analyze local report file(s) on this machine: no config, no account, no network')
+  .option('--format <type>', 'report format for --local (auto-detected when omitted)', validFormat)
+  .option('--output <type>', 'output for --local: table, json, or markdown', validOutput, 'table')
+  .action(async (inputs: string[], options: AnalyzeOptions) => {
+    if (options.local) { analyzeLocal(inputs, options); return; }
+    if (inputs.length > 0) throw new CliError(1, `Report paths require --local (e.g. "flakecheck analyze ${inputs[0]} --local"), or run "flakecheck ingest" to upload them`);
     const api = client(); const config = loadConfig();
     const spinner = new Spinner(`Analyzing repository window (${options.window} runs)...`).start();
     let result: AnalysisDetailResponse;
@@ -585,12 +651,13 @@ program.command('report').description('write a Markdown or JSON CI/PR report')
     if (options.output) appendFileSync(resolve(cwd(), options.output), `${markdown}\n`);
     console.log(markdown);
   });
-program.command('demo').description('send a synthetic Jest report through the Gateway').action(async () => {
-  const report = JSON.stringify({ testResults: [{ name: 'flakecheck-demo.test.ts', status: 'failed', assertionResults: [{ ancestorTitles: ['demo'], title: 'synthetic flaky test', status: 'failed', failureMessages: ['demo failure'] }] }] });
-  const result = await client().request('/api/ingest', { method: 'POST', headers: { 'X-FlakeCheck-Format': 'jest', 'Content-Type': 'application/json' }, body: report });
-  console.log('Demo report ingested:', JSON.stringify(result));
-});
-program.addHelpText('after', '\nConfiguration: .flakecheckrc.json (created by flakecheck init)\n');
+program.command('demo').description('run an offline demo analysis on an embedded multi-framework dataset (no config, no account, no network)')
+  .option('--json', 'output the demo analysis as JSON')
+  .action((options: { json?: boolean }) => {
+    const result = runDemoAnalysis();
+    console.log(options.json ? JSON.stringify(result, null, 2) : renderDemoReport(result, createPalette(Boolean(process.stdout.isTTY))));
+  });
+program.addHelpText('after', '\nTry it without an account:\n  flakecheck demo                                  offline demo on a synthetic CI dataset\n  flakecheck analyze ./junit.xml --local           analyze a local report, nothing is uploaded\n\nConfiguration for Gateway commands: .flakecheckrc.json (created by flakecheck init)\n');
 
 try {
   await program.parseAsync();
