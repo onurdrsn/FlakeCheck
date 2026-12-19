@@ -20,7 +20,7 @@ import {
   type DemoFramework,
   type DemoTest,
 } from './demo-dataset.js';
-import { createPalette, formatDuration, formatPercent, renderTable, truncate, type Color, type Palette, type TableCell } from './terminal.js';
+import { createPalette, formatDuration, formatPercent, renderBar, renderHeader, renderTable, truncate, type Color, type Palette, type TableCell } from './terminal.js';
 
 export const LOCAL_CTA = 'npx @onurdrsn/flakecheck analyze ./path/to/junit.xml --local';
 export const HOSTED_URL = 'https://flakecheck.onurd.com.tr';
@@ -213,13 +213,13 @@ export function renderDemoReport(result: DemoResult, palette: Palette = createPa
   const lines: string[] = [];
 
   lines.push('');
-  lines.push(`${p.paint('bold', '🧪 FlakeCheck Demo')} ${p.paint('gray', '· offline analysis of an embedded synthetic CI dataset (no account, no network)')}`);
+  lines.push(renderHeader('🧪', 'FlakeCheck Demo', 'offline analysis of an embedded synthetic CI dataset (no account, no network)', p));
   lines.push('');
   lines.push(`  ${label('Repository')}${result.repo} (${result.branch}) · ${result.commits} commits · ${result.runs} CI runs · ${result.runners} runners`);
   lines.push(`  ${label('Frameworks')}${result.frameworks.map((f) => FRAMEWORK_LABEL[f]).join(', ')} · ${result.totalTests} tests · ${result.totalAttempts} attempts`);
   lines.push('');
   lines.push(p.paint('bold', '  Summary'));
-  lines.push(`  ${label('Health Score')}${p.paint(healthColor, p.paint('bold', `${result.healthScore}/100`))}`);
+  lines.push(`  ${label('Health Score')}${renderBar(result.healthScore, 100, 14, healthColor, p)}  ${p.paint(healthColor, p.paint('bold', `${result.healthScore}/100`))}`);
   lines.push(`  ${label('Active Flakes')}${p.paint(result.activeFlakes ? 'yellow' : 'green', String(result.activeFlakes))} of ${result.evaluatedTests} evaluated tests` +
     `${result.stableFailures ? ` · ${p.paint('red', String(result.stableFailures))} deterministic failure(s)` : ''}` +
     `${result.skippedTests ? ` · ${result.skippedTests} skipped` : ''}`);

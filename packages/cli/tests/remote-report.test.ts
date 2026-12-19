@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  filterFlakeItems,
   renderDoctorReport,
   renderFlakesReport,
   renderIngestReport,
+  renderInspectReport,
   renderQuarantineActionReport,
   renderQuarantineListReport,
   renderRemoteAnalysisReport,
+  renderStatusReport,
 } from '../src/remote-report.js';
+import { createPalette, renderBar, renderError, renderSparkline, renderTable } from '../src/terminal.js';
 
 describe('renderRemoteAnalysisReport', () => {
   it('renders rich summary, category, recent runs, deduplicated flakes table, and quarantine actions', () => {
@@ -383,5 +387,145 @@ describe('renderDoctorReport', () => {
     });
     expect(authWarn).toContain('Warning: 401 Unauthorized');
     expect(authWarn).toContain('repository token verification requires attention.');
+  });
+});
+
+describe('renderStatusReport', () => {
+  it('renders health bar, waste, recent runs, and top flakes summary', () => {
+    const output = renderStatusReport({
+      repo: 'acme/storefront',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      summary: {
+        healthScore: 82,
+        wasteSeconds: 120,
+        wasteUsd: 0.016,
+        totalRuns: 10,
+        totalAttempts: 400,
+        classifiedTests: 40,
+        lastBranch: 'main',
+        lastCommitSha: 'abcdef123456',
+        recentRuns: [
+          { id: 'run-12345678', branch: 'main', commitSha: 'abcdef123456', passedAttempts: 38, failedAttempts: 2, totalAttempts: 40 },
+        ],
+      },
+      flakes: [
+        {
+          testId: 'fc_1',
+          category: 'PROVEN_FLAKE',
+          filePath: 'e2e/cart.spec.ts',
+          suiteName: 'cart',
+          testName: 'adds item',
+          evidence: { flakinessScore: 88, rootCause: 'timing_race', failCount: 2, sampleSize: 10 },
+        },
+      ],
+    });
+
+    expect(output).toContain('FlakeCheck Status');
+    expect(output).toContain('acme/storefront (main)');
+    expect(output).toContain('82/100');
+    expect(output).toContain('█');
+    expect(output).toContain('2m 0s');
+    expect(output).toContain('10 run(s) · 400 attempt(s)');
+    expect(output).toContain('Recent Runs');
+    expect(output).toContain('Detected Flaky Tests');
+    expect(output).toContain('Dashboard: https://flakecheck.onurd.com.tr');
+  });
+});
+
+describe('renderInspectReport', () => {
+  it('renders sparkline history, sanitized errors, inferred root cause, and quarantine hint', () => {
+    const output = renderInspectReport({
+      repo: 'acme/storefront',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      testId: 'fc_inspect_1',
+      limit: 10,
+      flake: {
+        testId: 'fc_inspect_1',
+        category: 'PROVEN_FLAKE',
+        filePath: 'e2e/pay.spec.ts',
+        suiteName: 'checkout',
+        testName: 'applies coupon',
+        evidence: { flakinessScore: 85, rootCause: 'timing_race', remediation: 'Await locator visibility.' },
+      },
+      timeline: [
+        {
+          attempt: { id: 'a2', runId: 'r2', testId: 'fc_inspect_1', attemptNumber: 2, status: 'PASSED', durationMs: 900 },
+          run: { id: 'r2-abcdef', branch: 'main', commitSha: '1111111aaaaaa' },
+        },
+        {
+          attempt: {
+            id: 'a1',
+            runId: 'r1',
+            testId: 'fc_inspect_1',
+            attemptNumber: 1,
+            status: 'FAILED',
+            durationMs: 5000,
+            rawError: 'Timeout 5000ms exceeded token=super-secret-value',
+          },
+          run: { id: 'r1-abcdef', branch: 'main', commitSha: '1111111aaaaaa' },
+        },
+      ],
+    });
+
+    expect(output).toContain('FlakeCheck Test Forensics');
+    expect(output).toContain('checkout › applies coupon');
+    expect(output).toContain('timing_race');
+    expect(output).toContain('1 passed');
+    expect(output).toContain('1 failed');
+    // Reversed chronological sparkline: FAILED then PASSED => ✗ ✓
+    expect(output).toContain('✗ ✓');
+    expect(output).toContain('token=<REDACTED>');
+    expect(output).not.toContain('super-secret-value');
+    expect(output).toContain('Await locator visibility.');
+    expect(output).toContain('flakecheck quarantine fc_inspect_1 --action add --reason "PROVEN_FLAKE: timing_race"');
+  });
+
+  it('handles empty execution timeline cleanly', () => {
+    const output = renderInspectReport({
+      repo: 'acme/api',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      testId: 'fc_none',
+      limit: 15,
+      timeline: [],
+    });
+    expect(output).toContain('No execution attempts found for fc_none in acme/api.');
+  });
+});
+
+describe('filterFlakeItems & filtered renderFlakesReport', () => {
+  it('filters by category, root cause, minScore, and limit', () => {
+    const items = [
+      { testId: 't1', category: 'PROVEN_FLAKE', evidence: { flakinessScore: 90, rootCause: 'timing_race' } },
+      { testId: 't2', category: 'PROVEN_FLAKE', evidence: { flakinessScore: 50, rootCause: 'network_external' } },
+      { testId: 't3', category: 'SUSPECTED_FLAKE', evidence: { flakinessScore: 40, rootCause: 'timing_race' } },
+    ];
+    const filtered = filterFlakeItems(items, { category: 'PROVEN_FLAKE', rootCause: 'timing_race', minScore: 80, limit: 1 });
+    expect(filtered.totalBeforeFilter).toBe(3);
+    expect(filtered.items.map((item) => item.testId)).toEqual(['t1']);
+    expect(filtered.filterSummary).toContain('category=PROVEN_FLAKE');
+
+    const rendered = renderFlakesReport({
+      repo: 'acme/storefront',
+      gatewayUrl: 'https://flakecheck.onurd.com.tr',
+      items: filtered.items,
+      filterSummary: filtered.filterSummary,
+      totalBeforeFilter: filtered.totalBeforeFilter,
+    });
+    expect(rendered).toContain('1 of 3 flakes');
+    expect(rendered).toContain('category=PROVEN_FLAKE');
+  });
+});
+
+describe('terminal visual helpers', () => {
+  it('renders Unicode box tables, bars, sparklines, and error hints', () => {
+    const plain = createPalette(false);
+    const table = renderTable([{ header: 'A' }, { header: 'B', align: 'right' }], [[{ text: 'x' }, { text: '1' }]], plain);
+    expect(table).toContain('┌');
+    expect(table).toContain('└');
+    expect(table).toContain('│');
+
+    expect(renderBar(50, 100, 10, 'green', plain)).toBe('█████░░░░░');
+    expect(renderSparkline(['PASSED', 'FAILED', 'SKIPPED'], plain)).toBe('✓ ✗ ○');
+    expect(renderError('Boom', 'Try again', plain)).toBe('✖ Error: Boom\n  Hint: Try again');
   });
 });

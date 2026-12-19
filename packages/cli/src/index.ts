@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { appendFileSync, createReadStream, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
-import { cwd, exit } from 'node:process';
+import { cwd, exit, stdin, stdout, stderr } from 'node:process';
 import { Command, InvalidArgumentError } from 'commander';
 import { githubMarkdown } from './report.js';
 import { renderDemoReport, runDemoAnalysis } from './demo.js';
@@ -21,28 +22,44 @@ import {
   type LocalOutput,
 } from './local-report.js';
 import {
+  filterFlakeItems,
   renderDoctorReport,
   renderFlakesReport,
   renderIngestReport,
+  renderInspectReport,
   renderQuarantineActionReport,
   renderQuarantineListReport,
   renderRemoteAnalysisReport,
+  renderStatusReport,
   type DoctorServiceCheck,
   type IngestFileResult,
   type RemoteAnalysisResponse,
   type RemoteSummaryResponse,
+  type TestTimelineEntry,
 } from './remote-report.js';
-import { createPalette } from './terminal.js';
+import { createPalette, renderError, renderHeader, type Palette } from './terminal.js';
+
+const DEFAULT_GATEWAY_URL = 'https://flakecheck.onurd.com.tr';
+const CONFIG_FILENAME = '.flakecheckrc.json';
 
 type Config = { gatewayUrl: string; repo: string; token: string };
 type Flake = { testId?: string; runId?: string; category?: string; confidence?: number; evidence?: Record<string, unknown>; filePath?: string; suiteName?: string; testName?: string };
 type FlakeResponse = { items: Flake[]; page?: number; pageSize?: number };
 type Format = LocalFormat;
 type AnalyzeOptions = { window: number; failOnFlake?: boolean; json?: boolean; local?: boolean; format?: Format; output: LocalOutput };
+type IngestOptions = { format?: Format; commit?: string; branch?: string; runId?: string; analyze?: boolean; window: number; failOnFlake?: boolean };
+type CheckOptions = { format?: Format; local?: boolean; remote?: boolean; window: number; failOnFlake?: boolean; output: LocalOutput; json?: boolean; commit?: string; branch?: string; runId?: string };
 
-class CliError extends Error { constructor(public readonly code: number, message: string) { super(message); } }
+class CliError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+    public readonly hint?: string,
+  ) {
+    super(message);
+  }
+}
 
-const configPath = resolve(cwd(), '.flakecheckrc.json');
 const posixPath = (value: string) => value.replaceAll('\\', '/');
 const displayPath = (file: string) => {
   const rel = relative(cwd(), file);
@@ -62,16 +79,83 @@ const validOutput = (value: string): LocalOutput => {
   if (!match) throw new InvalidArgumentError('output must be table, json, or markdown');
   return match;
 };
-function loadConfig(): Config {
-  if (!existsSync(configPath)) throw new CliError(1, `Missing ${basename(configPath)}; run "flakecheck init" first`);
+const parsePositiveInt = (value: string): number => {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) throw new InvalidArgumentError('value must be a positive integer');
+  return parsed;
+};
+const parseScoreInt = (value: string): number => {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) throw new InvalidArgumentError('score must be between 0 and 100');
+  return parsed;
+};
+
+function getCliVersion(): string {
   try {
-    const config = JSON.parse(readFileSync(configPath, 'utf8')) as Partial<Config>;
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
+    if (!pkg.version) throw new Error('package.json does not define a version');
+    return pkg.version;
+  } catch (error) {
+    throw new Error(`Failed to read CLI version from package.json: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+const program = new Command()
+  .name('flakecheck')
+  .description('FlakeCheck — Detect flaky tests, quantify CI waste, and auto-quarantine unreliable suites')
+  .version(getCliVersion())
+  .option('-c, --config <path>', `path to ${CONFIG_FILENAME}`)
+  .option('--no-color', 'disable ANSI colors in terminal output');
+
+function activePalette(isTty: boolean | undefined): Palette {
+  const opts = program.opts<{ color?: boolean }>();
+  return createPalette(Boolean(isTty) && opts.color !== false);
+}
+
+/** Resolves explicit --config or walks upward from cwd() looking for .flakecheckrc.json. */
+function findConfigPath(): { path: string; found: boolean } {
+  const explicit = program.opts<{ config?: string }>().config;
+  if (explicit) {
+    const resolved = resolve(cwd(), explicit);
+    return { path: resolved, found: existsSync(resolved) };
+  }
+  let dir = resolve(cwd());
+  while (true) {
+    const candidate = resolve(dir, CONFIG_FILENAME);
+    if (existsSync(candidate)) return { path: candidate, found: true };
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return { path: resolve(cwd(), CONFIG_FILENAME), found: false };
+}
+
+function loadConfig(): Config {
+  const { path: resolved, found } = findConfigPath();
+  if (!found) {
+    throw new CliError(
+      1,
+      `Missing ${basename(resolved)}; run "flakecheck init" first`,
+      [
+        'Connect to FlakeCheck: flakecheck init',
+        'Try offline demo:      flakecheck demo',
+        'Check a local report:  flakecheck check ./junit.xml',
+      ].join('\n'),
+    );
+  }
+  try {
+    const config = JSON.parse(readFileSync(resolved, 'utf8')) as Partial<Config>;
     if (!config.gatewayUrl || !config.repo || !config.token) throw new Error('gatewayUrl, repo and token are required');
     return { gatewayUrl: config.gatewayUrl.replace(/\/+$/, ''), repo: validRepo(config.repo), token: config.token };
   } catch (error) {
-    throw new CliError(1, `Invalid ${basename(configPath)}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new CliError(
+      1,
+      `Invalid ${basename(resolved)}: ${error instanceof Error ? error.message : String(error)}`,
+      `Regenerate it with "flakecheck init" or pass --config <path>.`,
+    );
   }
 }
+
 class GatewayClient {
   constructor(private readonly config: Config) {}
   async request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -86,12 +170,22 @@ class GatewayClient {
     const body = await response.text();
     let parsed: unknown = body;
     try { parsed = body ? JSON.parse(body) : undefined; } catch { /* text response */ }
-    if (!response.ok) throw new CliError(1, `${response.status} ${response.statusText}: ${typeof parsed === 'object' && parsed !== null && 'error' in parsed ? String((parsed as { error: unknown }).error) : body}`);
+    if (!response.ok) {
+      const detail = typeof parsed === 'object' && parsed !== null && 'error' in parsed ? String((parsed as { error: unknown }).error) : body;
+      const hint = response.status === 401 || response.status === 403
+        ? 'Check your API token and repo in .flakecheckrc.json or run "flakecheck doctor".'
+        : undefined;
+      throw new CliError(1, `${response.status} ${response.statusText}: ${detail}`, hint);
+    }
     return parsed as T;
   }
-  flakes(format = 'json') { return this.request<FlakeResponse>(`/api/flakes?page=1&pageSize=100`, { headers: { Accept: format === 'json' ? 'application/json' : 'text/plain' } }); }
+  flakes(format = 'json') {
+    return this.request<FlakeResponse>('/api/flakes?page=1&pageSize=100', { headers: { Accept: format === 'json' ? 'application/json' : 'text/plain' } });
+  }
 }
+
 function client() { return new GatewayClient(loadConfig()); }
+
 function matches(pattern: string, value: string): boolean {
   const regexSource = pattern.replace(/\*\*\/|\*\*|\*|[.+?^${}()|[\]\\]/g, (token) => {
     if (token === '**/') return '(?:.*/)?';
@@ -101,6 +195,7 @@ function matches(pattern: string, value: string): boolean {
   });
   return new RegExp(`^${regexSource}$`, 'i').test(posixPath(value));
 }
+
 function filesFor(input: string): string[] {
   const normalized = posixPath(input);
   if (!normalized.includes('*')) return [resolve(cwd(), input)];
@@ -122,73 +217,34 @@ function filesFor(input: string): string[] {
   walk(root);
   return found.sort();
 }
+
 function requireDir(path: string): string[] { return readdirSync(path); }
 function isDirectory(path: string) { return statSync(path).isDirectory(); }
 function asCsv(items: Flake[]) { return ['test_id,run_id,category,confidence,file_path,test_name', ...items.map((item) => [item.testId, item.runId, item.category, item.confidence, item.filePath, item.testName].map((value) => `"${String(value ?? '').replaceAll('"', '""')}"`).join(','))].join('\n'); }
 function asMarkdown(items: Flake[]) { return ['| Test | Category | Confidence | File |', '|---|---|---:|---|', ...items.map((item) => `| ${item.testName ?? item.testId ?? '-'} | ${item.category ?? '-'} | ${item.confidence ?? 0}% | ${item.filePath ?? '-'} |`)].join('\n'); }
-function addCommonOptions(command: Command) { return command.option('-c, --config <path>', 'configuration path', configPath); }
 function formatTerminalLink(url: string): string {
-  return process.stdout.isTTY ? `\x1b]8;;${url}\x1b\\${url}\x1b]8;;\x1b\\` : url;
+  return activePalette(stdout.isTTY).enabled ? `\x1b]8;;${url}\x1b\\${url}\x1b]8;;\x1b\\` : url;
 }
 
-function getCliVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
-    if (!pkg.version) throw new Error('package.json does not define a version');
-    return pkg.version;
-  } catch (error) {
-    throw new Error(`Failed to read CLI version from package.json: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-const program = new Command().name('flakecheck').description('HTTP-only FlakeCheck Gateway client').version(getCliVersion());
-program.command('server').description('print the hosted FlakeCheck web dashboard URL')
-  .option('--url <url>', 'dashboard URL (defaults to gatewayUrl in .flakecheckrc.json)')
-  .option('--no-open', 'print the plain URL without terminal hyperlink formatting')
-  .action((options: { url?: string; open: boolean }) => {
-    let url = options.url?.trim();
-    if (!url && existsSync(configPath)) {
-      try { url = loadConfig().gatewayUrl; } catch { /* ignore fallback error */ }
-    }
-    if (!url) throw new CliError(1, 'Pass --url <dashboard-url> or configure gatewayUrl via "flakecheck init"');
-    let dashboardUrl: URL;
-    try {
-      dashboardUrl = new URL(url);
-      if (!['http:', 'https:'].includes(dashboardUrl.protocol)) throw new Error('URL must use http or https');
-    } catch (error) {
-      throw new CliError(1, `Invalid dashboard URL: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const resolved = dashboardUrl.toString();
-    console.log(`FlakeCheck dashboard: ${options.open ? formatTerminalLink(resolved) : resolved}`);
-  });
-program.command('init').description('create a repository-scoped CLI configuration')
-  .requiredOption('--gateway <url>', 'Gateway URL')
-  .requiredOption('--repo <owner/name>', 'canonical repository', validRepo)
-  .requiredOption('--token <token>', 'repository API token')
-  .action((options: { gateway: string; repo: string; token: string }) => {
-    writeFileSync(configPath, `${JSON.stringify({ gatewayUrl: options.gateway.replace(/\/+$/, ''), repo: options.repo, token: options.token }, null, 2)}\n`, { mode: 0o600 });
-    console.log(`Wrote ${configPath}`);
-    console.log('Next: run "flakecheck doctor" to verify Gateway connectivity.');
-  });
 class Spinner {
   private timer?: NodeJS.Timeout;
   private frame = 0;
   private frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  private isTty: boolean;
+  private colorEnabled: boolean;
 
   constructor(private message: string) {
-    this.isTty = Boolean(process.stdout.isTTY);
+    this.colorEnabled = activePalette(stdout.isTTY).enabled;
   }
 
   start() {
-    if (!this.isTty) {
+    if (!this.colorEnabled) {
       console.log(`... ${this.message}`);
       return this;
     }
-    process.stdout.write(`\x1b[?25l\x1b[36m${this.frames[0]}\x1b[0m ${this.message}`);
+    stdout.write(`\x1b[?25l\x1b[36m${this.frames[0]}\x1b[0m ${this.message}`);
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % this.frames.length;
-      process.stdout.write(`\r\x1b[36m${this.frames[this.frame]}\x1b[0m ${this.message}`);
+      stdout.write(`\r\x1b[36m${this.frames[this.frame]}\x1b[0m ${this.message}`);
     }, 80);
     return this;
   }
@@ -196,36 +252,40 @@ class Spinner {
   stop(status: 'ok' | 'error' = 'ok', finishMessage?: string) {
     if (this.timer) clearInterval(this.timer);
     const msg = finishMessage ?? this.message;
-    if (this.isTty) {
+    if (this.colorEnabled) {
       const symbol = status === 'ok' ? '\x1b[32m✔\x1b[0m' : '\x1b[31m✖\x1b[0m';
-      process.stdout.write(`\r${symbol} ${msg}\x1b[K\n\x1b[?25h`);
+      stdout.write(`\r${symbol} ${msg}\x1b[K\n\x1b[?25h`);
     } else if (finishMessage) {
       console.log(`${status === 'ok' ? '✔' : '✖'} ${finishMessage}`);
     }
   }
 }
 
-function readGitMetadataFromFs(startDir = cwd()): { commitSha?: string; branch?: string } {
+function findGitDir(startDir = cwd()): string | undefined {
   try {
     let dir = resolve(startDir);
-    let gitDir: string | undefined;
     while (true) {
       const candidate = resolve(dir, '.git');
       if (existsSync(candidate)) {
-        if (isDirectory(candidate)) {
-          gitDir = candidate;
-        } else {
-          const pointer = readFileSync(candidate, 'utf8').trim();
-          if (pointer.startsWith('gitdir:')) {
-            gitDir = resolve(dir, pointer.slice('gitdir:'.length).trim());
-          }
+        if (isDirectory(candidate)) return candidate;
+        const pointer = readFileSync(candidate, 'utf8').trim();
+        if (pointer.startsWith('gitdir:')) {
+          return resolve(dir, pointer.slice('gitdir:'.length).trim());
         }
-        break;
+        return undefined;
       }
       const parent = dirname(dir);
-      if (parent === dir) break;
+      if (parent === dir) return undefined;
       dir = parent;
     }
+  } catch {
+    return undefined;
+  }
+}
+
+function readGitMetadataFromFs(startDir = cwd()): { commitSha?: string; branch?: string } {
+  try {
+    const gitDir = findGitDir(startDir);
     if (!gitDir) return {};
     const headPath = resolve(gitDir, 'HEAD');
     if (!existsSync(headPath)) return {};
@@ -254,6 +314,46 @@ function readGitMetadataFromFs(startDir = cwd()): { commitSha?: string; branch?:
   }
 }
 
+function parseRepoFromRemoteUrl(url: string): string | undefined {
+  const cleaned = url.trim().replace(/\.git$/i, '');
+  const sshMatch = cleaned.match(/^[^@]+@[^:]+:([^/\s]+\/[^/\s]+)$/);
+  if (sshMatch?.[1]) return sshMatch[1];
+  try {
+    const parsed = new URL(cleaned);
+    const parts = parsed.pathname.replace(/^\/+/, '').split('/').filter(Boolean);
+    if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  } catch { /* ignore non-URL remotes */ }
+  return undefined;
+}
+
+/** Reads .git/config without spawning git to prefill owner/name for `flakecheck init`. */
+function detectGitRemoteRepo(startDir = cwd()): string | undefined {
+  try {
+    const gitDir = findGitDir(startDir);
+    if (!gitDir) return undefined;
+    const configFile = resolve(gitDir, 'config');
+    if (!existsSync(configFile)) return undefined;
+    const lines = readFileSync(configFile, 'utf8').split(/\r?\n/);
+    let inOrigin = false;
+    let fallbackUrl: string | undefined;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith('[')) {
+        inOrigin = /^\[remote\s+"origin"\]$/i.test(line);
+        continue;
+      }
+      const match = line.match(/^url\s*=\s*(.+)$/i);
+      if (match?.[1]) {
+        if (inOrigin) return parseRepoFromRemoteUrl(match[1]);
+        if (!fallbackUrl) fallbackUrl = match[1];
+      }
+    }
+    return fallbackUrl ? parseRepoFromRemoteUrl(fallbackUrl) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function detectGitContext(files?: string[]): { commitSha?: string; branch?: string } {
   if (files && files.length > 0 && files[0]) {
     const fromFileDir = readGitMetadataFromFs(dirname(resolve(cwd(), files[0])));
@@ -262,75 +362,19 @@ function detectGitContext(files?: string[]): { commitSha?: string; branch?: stri
   return readGitMetadataFromFs(cwd());
 }
 
-program.command('ingest <files...>').description('stream one or more test reports to the Gateway under a single run')
-  .requiredOption('--format <type>', 'report format', validFormat)
-  .option('--commit <sha>', 'Git commit SHA')
-  .option('--branch <name>', 'Git branch name')
-  .option('--run-id <id>', 'shared run identifier to group multiple test report files')
-  .action(async (inputs: string[], options: { format: Format; commit?: string; branch?: string; runId?: string }) => {
-    const config = loadConfig();
-    const api = new GatewayClient(config);
-    const files = [...new Set(inputs.flatMap((input) => filesFor(input)))];
-    if (!files.length) throw new CliError(1, `No files matched ${inputs.join(', ')}`);
-
-    const git = detectGitContext(files);
-    const commitSha = options.commit || git.commitSha;
-    const branch = options.branch || git.branch || '';
-    const sharedRunId = options.runId || commitSha || `batch-${Date.now()}`;
-
-    let totalIngestedAttempts = 0;
-    let groupedRunId = '';
-    const ingestedFiles: IngestFileResult[] = [];
-
-    for (const file of files) {
-      if (!existsSync(file)) throw new CliError(1, `Report does not exist: ${posixPath(file)}`);
-      const spinner = new Spinner(`Streaming ${basename(file)} to FlakeCheck Gateway...`).start();
-      try {
-        const headers: Record<string, string> = {
-          'X-FlakeCheck-Format': options.format,
-          'Content-Type': 'application/octet-stream',
-          'X-FlakeCheck-Source-File-Path': posixPath(file),
-          'X-FlakeCheck-Ci-Workflow-Name': 'flakecheck-cli',
-          'X-FlakeCheck-Run-Id': sharedRunId,
-        };
-        if (branch) headers['X-FlakeCheck-Branch'] = branch;
-        if (commitSha) headers['X-FlakeCheck-Commit-Sha'] = commitSha;
-
-        const response = await api.request<{ runId: string; ingestedAttempts: number }>('/api/ingest', {
-          method: 'POST',
-          headers,
-          body: Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>,
-        });
-        groupedRunId = response.runId;
-        totalIngestedAttempts += response.ingestedAttempts;
-        ingestedFiles.push({ file: displayPath(file), runId: response.runId, attempts: response.ingestedAttempts });
-        spinner.stop('ok', `${posixPath(file)}: ${response.runId.slice(0, 8)}… (${response.ingestedAttempts} attempts ingested) [commit: ${commitSha ? commitSha.slice(0, 7) : 'n/a'}]`);
-      } catch (err) {
-        spinner.stop('error', `Failed to ingest ${posixPath(file)}`);
-        throw err;
-      }
-    }
-
-    if (groupedRunId) {
-      console.log(renderIngestReport({
-        repo: config.repo,
-        format: options.format,
-        runId: groupedRunId,
-        branch: branch || undefined,
-        commitSha,
-        totalAttempts: totalIngestedAttempts,
-        files: ingestedFiles,
-      }, createPalette(Boolean(process.stdout.isTTY))));
-    }
-  });
-
-type AnalysisDetailResponse = RemoteAnalysisResponse;
-
-/** Offline `analyze --local`: never reads .flakecheckrc.json and never touches the network. */
-function analyzeLocal(inputs: string[], options: AnalyzeOptions): void {
-  if (inputs.length === 0) throw new CliError(1, 'Pass a report file or glob, e.g. "flakecheck analyze ./test-results/junit.xml --local"');
+/** Offline local report analysis shared by `analyze --local` and `check`. */
+function analyzeLocal(inputs: string[], options: { format?: Format | undefined; output: LocalOutput; json?: boolean | undefined; failOnFlake?: boolean | undefined }): void {
+  if (inputs.length === 0) {
+    throw new CliError(
+      1,
+      'Pass a report file or glob, e.g. "flakecheck check ./test-results/junit.xml"',
+      'Supported formats: junit, ctrf, jest, vitest, playwright, pytest, mocha, go.',
+    );
+  }
   const files = [...new Set(inputs.flatMap((input) => filesFor(input)))];
-  if (!files.length) throw new CliError(1, `No files matched ${inputs.join(', ')}`);
+  if (!files.length) {
+    throw new CliError(1, `No files matched ${inputs.join(', ')}`, 'Check the path or quote glob patterns like "reports/**/*.xml".');
+  }
   const attempts: LocalAttempt[] = [];
   const formats = new Set<LocalFormat>();
   for (const file of files) {
@@ -341,7 +385,9 @@ function analyzeLocal(inputs: string[], options: AnalyzeOptions): void {
       formats.add(format);
       attempts.push(...parseLocalReport(content, format, displayPath(file)));
     } catch (error) {
-      if (error instanceof ReportParseError) throw new CliError(1, error.message);
+      if (error instanceof ReportParseError) {
+        throw new CliError(1, error.message, 'Pass --format <junit|ctrf|jest|vitest|playwright|pytest|mocha|go> explicitly.');
+      }
       throw error;
     }
   }
@@ -349,12 +395,306 @@ function analyzeLocal(inputs: string[], options: AnalyzeOptions): void {
   const output: LocalOutput = options.json ? 'json' : options.output;
   if (output === 'json') console.log(renderLocalJson(summary));
   else if (output === 'markdown') console.log(renderLocalMarkdown(summary));
-  else console.log(renderLocalTable(summary, createPalette(Boolean(process.stdout.isTTY))));
+  else console.log(renderLocalTable(summary, activePalette(stdout.isTTY)));
   if (options.failOnFlake && summary.flaky > 0) throw new CliError(2, `${summary.flaky} flaky test(s) found`);
 }
 
+async function runRemoteIngest(
+  api: GatewayClient,
+  config: Config,
+  inputs: string[],
+  options: { format?: Format | undefined; commit?: string | undefined; branch?: string | undefined; runId?: string | undefined },
+): Promise<{ runId: string; totalAttempts: number; files: IngestFileResult[]; formats: string[] }> {
+  const files = [...new Set(inputs.flatMap((input) => filesFor(input)))];
+  if (!files.length) {
+    throw new CliError(1, `No files matched ${inputs.join(', ')}`, 'Quote glob patterns like "test-results/*.xml".');
+  }
+
+  const git = detectGitContext(files);
+  const commitSha = options.commit || git.commitSha;
+  const branch = options.branch || git.branch || '';
+  const sharedRunId = options.runId || commitSha || `batch-${Date.now()}`;
+
+  let totalIngestedAttempts = 0;
+  let groupedRunId = '';
+  const ingestedFiles: IngestFileResult[] = [];
+  const usedFormats = new Set<string>();
+
+  for (const file of files) {
+    if (!existsSync(file) || isDirectory(file)) throw new CliError(1, `Report does not exist: ${posixPath(file)}`);
+    let fileFormat: Format;
+    if (options.format) {
+      fileFormat = options.format;
+    } else {
+      try {
+        fileFormat = detectFormat(readFileSync(file, 'utf8'), file);
+      } catch (error) {
+        if (error instanceof ReportParseError) {
+          throw new CliError(1, error.message, 'Pass --format <junit|ctrf|jest|vitest|playwright|pytest|mocha|go> explicitly.');
+        }
+        throw error;
+      }
+    }
+    usedFormats.add(fileFormat);
+
+    const spinner = new Spinner(`Streaming ${basename(file)} (${fileFormat}) to FlakeCheck Gateway...`).start();
+    try {
+      const headers: Record<string, string> = {
+        'X-FlakeCheck-Format': fileFormat,
+        'Content-Type': 'application/octet-stream',
+        'X-FlakeCheck-Source-File-Path': posixPath(file),
+        'X-FlakeCheck-Ci-Workflow-Name': 'flakecheck-cli',
+        'X-FlakeCheck-Run-Id': sharedRunId,
+      };
+      if (branch) headers['X-FlakeCheck-Branch'] = branch;
+      if (commitSha) headers['X-FlakeCheck-Commit-Sha'] = commitSha;
+
+      const response = await api.request<{ runId: string; ingestedAttempts: number }>('/api/ingest', {
+        method: 'POST',
+        headers,
+        body: Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>,
+      });
+      groupedRunId = response.runId;
+      totalIngestedAttempts += response.ingestedAttempts;
+      ingestedFiles.push({ file: displayPath(file), runId: response.runId, attempts: response.ingestedAttempts });
+      spinner.stop('ok', `${posixPath(file)}: ${response.runId.slice(0, 8)}… (${response.ingestedAttempts} attempts ingested) [commit: ${commitSha ? commitSha.slice(0, 7) : 'n/a'}]`);
+    } catch (err) {
+      spinner.stop('error', `Failed to ingest ${posixPath(file)}`);
+      throw err;
+    }
+  }
+
+  const formats = [...usedFormats];
+  if (groupedRunId) {
+    console.log(renderIngestReport({
+      repo: config.repo,
+      format: formats.join(', '),
+      runId: groupedRunId,
+      branch: branch || undefined,
+      commitSha,
+      totalAttempts: totalIngestedAttempts,
+      files: ingestedFiles,
+    }, activePalette(stdout.isTTY)));
+  }
+  return { runId: groupedRunId, totalAttempts: totalIngestedAttempts, files: ingestedFiles, formats };
+}
+
+async function runRemoteAnalyze(
+  api: GatewayClient,
+  config: Config,
+  options: { window: number; failOnFlake?: boolean | undefined; json?: boolean | undefined },
+): Promise<void> {
+  const spinner = new Spinner(`Analyzing repository window (${options.window} runs)...`).start();
+  let result: RemoteAnalysisResponse;
+  try {
+    result = await api.request<RemoteAnalysisResponse>('/api/analyze', {
+      method: 'POST',
+      body: JSON.stringify({ repo: config.repo, runId: 'latest', windowSize: options.window }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    spinner.stop('ok', 'Analysis complete.');
+  } catch (err) {
+    spinner.stop('error', 'Analysis failed.');
+    throw err;
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const [summarySettled, flakesSettled] = await Promise.allSettled([
+      api.request<RemoteSummaryResponse>('/api/summary'),
+      api.flakes(),
+    ]);
+    const summary = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
+    const flakes = flakesSettled.status === 'fulfilled' ? flakesSettled.value.items : [];
+    console.log(renderRemoteAnalysisReport({
+      repo: config.repo,
+      gatewayUrl: config.gatewayUrl,
+      window: options.window,
+      analysis: result,
+      summary,
+      flakes,
+    }, activePalette(stdout.isTTY)));
+  }
+
+  if (options.failOnFlake && result.flakesFound > 0) throw new CliError(2, `${result.flakesFound} flakes found`);
+}
+
+/* ───────────────────────────── Commands ───────────────────────────── */
+
+program.command('server').description('print the hosted FlakeCheck web dashboard URL')
+  .option('--url <url>', `dashboard URL (defaults to gatewayUrl in ${CONFIG_FILENAME})`)
+  .option('--no-open', 'print the plain URL without terminal hyperlink formatting')
+  .action((options: { url?: string; open: boolean }) => {
+    let url = options.url?.trim();
+    if (!url && findConfigPath().found) {
+      try { url = loadConfig().gatewayUrl; } catch { /* ignore fallback error */ }
+    }
+    if (!url) {
+      throw new CliError(
+        1,
+        'No dashboard URL configured',
+        `Pass --url ${DEFAULT_GATEWAY_URL} or run "flakecheck init".`,
+      );
+    }
+    let dashboardUrl: URL;
+    try {
+      dashboardUrl = new URL(url);
+      if (!['http:', 'https:'].includes(dashboardUrl.protocol)) throw new Error('URL must use http or https');
+    } catch (error) {
+      throw new CliError(1, `Invalid dashboard URL: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const resolved = dashboardUrl.toString();
+    console.log(`FlakeCheck dashboard: ${options.open ? formatTerminalLink(resolved) : resolved}`);
+  });
+
+program.command('init').description('connect this repository to FlakeCheck (interactive or flag-based)')
+  .option('--gateway <url>', `Gateway URL (default: ${DEFAULT_GATEWAY_URL})`)
+  .option('--repo <owner/name>', 'canonical repository (auto-detected from .git/config)', validRepo)
+  .option('--token <token>', 'repository API token')
+  .option('--no-verify', 'skip Gateway connectivity verification after writing config')
+  .action(async (options: { gateway?: string; repo?: string; token?: string; verify: boolean }) => {
+    const p = activePalette(stdout.isTTY);
+    const detectedRepo = detectGitRemoteRepo();
+    let gateway = options.gateway?.trim() || DEFAULT_GATEWAY_URL;
+    let repo = options.repo?.trim() || detectedRepo || '';
+    let token = options.token?.trim() || '';
+
+    const needsPrompt = !repo || !token || (!options.gateway && !options.token);
+    if (needsPrompt && stdin.isTTY && stdout.isTTY) {
+      console.log('');
+      console.log(renderHeader('⚙️', 'FlakeCheck Setup', 'create repository configuration', p));
+      console.log('');
+      const rl = createInterface({ input: stdin, output: stdout });
+      try {
+        if (!options.gateway) {
+          const answer = (await rl.question(`  Gateway URL [${gateway}]: `)).trim();
+          if (answer) gateway = answer;
+        }
+        if (!options.repo) {
+          const prompt = detectedRepo ? `  Repository (owner/name) [${detectedRepo}]: ` : '  Repository (owner/name): ';
+          const answer = (await rl.question(prompt)).trim();
+          if (answer) repo = answer;
+        }
+        if (!token) {
+          token = (await rl.question(`  API Token (from ${gateway}): `)).trim();
+        }
+      } finally {
+        rl.close();
+      }
+      console.log('');
+    }
+
+    const missing: string[] = [];
+    if (!repo) missing.push('--repo <owner/name>');
+    if (!token) missing.push('--token <TOKEN>');
+    if (missing.length > 0) {
+      throw new CliError(
+        1,
+        `Missing required init options: ${missing.join(', ')}`,
+        `Example: flakecheck init --repo ${detectedRepo ?? 'owner/name'} --token <TOKEN>`,
+      );
+    }
+
+    const normalizedGateway = gateway.replace(/\/+$/, '');
+    try {
+      const parsed = new URL(normalizedGateway);
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('must use http or https');
+    } catch (error) {
+      throw new CliError(1, `Invalid gateway URL "${normalizedGateway}": ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const validatedRepo = validRepo(repo);
+    const targetPath = resolve(cwd(), program.opts<{ config?: string }>().config ?? CONFIG_FILENAME);
+    writeFileSync(
+      targetPath,
+      `${JSON.stringify({ gatewayUrl: normalizedGateway, repo: validatedRepo, token }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+
+    const label = (text: string) => p.paint('cyan', text.padEnd(14));
+    console.log('');
+    console.log(renderHeader('✔', 'FlakeCheck Configured', validatedRepo, p));
+    console.log('');
+    console.log(`  ${label('Config File')}${displayPath(targetPath)}`);
+    console.log(`  ${label('Gateway')}${normalizedGateway}`);
+    console.log(`  ${label('Repository')}${validatedRepo}`);
+
+    if (options.verify) {
+      const verifyClient = new GatewayClient({ gatewayUrl: normalizedGateway, repo: validatedRepo, token });
+      try {
+        await verifyClient.request<Record<string, unknown>>('/api/summary');
+        console.log(`  ${label('Connection')}${p.paint('green', 'Verified (token accepted)')}`);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.log(`  ${label('Connection')}${p.paint('yellow', `Unverified (${msg})`)}`);
+      }
+    }
+
+    console.log('');
+    console.log(`${p.paint('bold', 'Next:')} ${p.paint('cyan', 'flakecheck check ./test-results/junit.xml')} ${p.paint('gray', '·')} ${p.paint('cyan', 'flakecheck doctor')}`);
+    console.log('');
+  });
+
+program.command('check <files...>').description('one-command check: local offline if unconfigured, or ingest + analyze when connected')
+  .option('--format <type>', 'report format (auto-detected when omitted)', validFormat)
+  .option('--local', 'force offline local analysis even if .flakecheckrc.json exists')
+  .option('--remote', 'force upload + remote analysis (requires .flakecheckrc.json)')
+  .option('--window <runs>', 'window size for remote analysis', parsePositiveInt, 30)
+  .option('--fail-on-flake', 'exit 2 when flakes are found')
+  .option('--output <type>', 'output for local mode: table, json, or markdown', validOutput, 'table')
+  .option('--json', 'output raw JSON')
+  .option('--commit <sha>', 'Git commit SHA (remote mode)')
+  .option('--branch <name>', 'Git branch name (remote mode)')
+  .option('--run-id <id>', 'shared run identifier (remote mode)')
+  .action(async (inputs: string[], options: CheckOptions) => {
+    if (options.local && options.remote) {
+      throw new CliError(1, 'Cannot use --local and --remote together');
+    }
+    const { found: hasConfig } = findConfigPath();
+    const useLocal = Boolean(options.local) || (!options.remote && !hasConfig);
+    if (useLocal) {
+      if (!options.local && !options.json && options.output === 'table') {
+        const p = activePalette(stdout.isTTY);
+        console.log(p.paint('gray', `ℹ No ${CONFIG_FILENAME} found — running offline local check (run "flakecheck init" to track CI history).`));
+      }
+      analyzeLocal(inputs, { format: options.format, output: options.output, json: options.json, failOnFlake: options.failOnFlake });
+      return;
+    }
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    await runRemoteIngest(api, config, inputs, {
+      format: options.format,
+      commit: options.commit,
+      branch: options.branch,
+      runId: options.runId,
+    });
+    await runRemoteAnalyze(api, config, { window: options.window, failOnFlake: options.failOnFlake, json: options.json });
+  });
+
+program.command('ingest <files...>').description('stream one or more test reports to the Gateway under a single run')
+  .option('--format <type>', 'report format (auto-detected when omitted)', validFormat)
+  .option('--commit <sha>', 'Git commit SHA')
+  .option('--branch <name>', 'Git branch name')
+  .option('--run-id <id>', 'shared run identifier to group multiple test report files')
+  .option('--analyze', 'run remote flake analysis immediately after ingest')
+  .option('--window <runs>', 'window size when --analyze is set', parsePositiveInt, 30)
+  .option('--fail-on-flake', 'exit 2 when flakes are found (with --analyze)')
+  .action(async (inputs: string[], options: IngestOptions) => {
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    await runRemoteIngest(api, config, inputs, {
+      format: options.format,
+      commit: options.commit,
+      branch: options.branch,
+      runId: options.runId,
+    });
+    if (options.analyze) {
+      await runRemoteAnalyze(api, config, { window: options.window, failOnFlake: options.failOnFlake });
+    }
+  });
+
 program.command('analyze [files...]').description('classify the current repository window via the Gateway, or analyze local report files offline with --local')
-  .option('--window <runs>', 'window size', (value) => Number.parseInt(value, 10), 30)
+  .option('--window <runs>', 'window size', parsePositiveInt, 30)
   .option('--fail-on-flake', 'exit 2 when flakes are found')
   .option('--json', 'output raw JSON')
   .option('--local', 'analyze local report file(s) on this machine: no config, no account, no network')
@@ -362,57 +702,98 @@ program.command('analyze [files...]').description('classify the current reposito
   .option('--output <type>', 'output for --local: table, json, or markdown', validOutput, 'table')
   .action(async (inputs: string[], options: AnalyzeOptions) => {
     if (options.local) { analyzeLocal(inputs, options); return; }
-    if (inputs.length > 0) throw new CliError(1, `Report paths require --local (e.g. "flakecheck analyze ${inputs[0]} --local"), or run "flakecheck ingest" to upload them`);
-    const api = client(); const config = loadConfig();
-    const spinner = new Spinner(`Analyzing repository window (${options.window} runs)...`).start();
-    let result: AnalysisDetailResponse;
-    try {
-      result = await api.request<AnalysisDetailResponse>('/api/analyze', {
-        method: 'POST',
-        body: JSON.stringify({ repo: config.repo, runId: 'latest', windowSize: options.window }),
-        headers: { 'Content-Type': 'application/json' },
-      });
-      spinner.stop('ok', 'Analysis complete.');
-    } catch (err) {
-      spinner.stop('error', 'Analysis failed.');
-      throw err;
+    if (inputs.length > 0) {
+      throw new CliError(
+        1,
+        `Report paths require --local (e.g. "flakecheck analyze ${inputs[0]} --local")`,
+        `Or run "flakecheck check ${inputs[0]}" to auto-detect local vs. remote mode.`,
+      );
     }
-
-    if (options.json) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      const [summarySettled, flakesSettled] = await Promise.allSettled([
-        api.request<RemoteSummaryResponse>('/api/summary'),
-        api.flakes(),
-      ]);
-      const summary = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
-      const flakes = flakesSettled.status === 'fulfilled' ? flakesSettled.value.items : [];
-      console.log(renderRemoteAnalysisReport({
-        repo: config.repo,
-        gatewayUrl: config.gatewayUrl,
-        window: options.window,
-        analysis: result,
-        summary,
-        flakes,
-      }, createPalette(Boolean(process.stdout.isTTY))));
-    }
-
-    if (options.failOnFlake && result.flakesFound > 0) throw new CliError(2, `${result.flakesFound} flakes found`);
+    const config = loadConfig();
+    await runRemoteAnalyze(new GatewayClient(config), config, {
+      window: options.window,
+      failOnFlake: options.failOnFlake,
+      json: options.json,
+    });
   });
-program.command('flakes').description('list active flakes')
+
+program.command('status').description('show a repository reliability snapshot without re-running analysis')
+  .option('--json', 'output raw JSON')
+  .action(async (options: { json?: boolean }) => {
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    const [summary, flakeResponse] = await Promise.all([
+      api.request<RemoteSummaryResponse>('/api/summary'),
+      api.flakes(),
+    ]);
+    if (options.json) {
+      console.log(JSON.stringify({ repo: config.repo, summary, flakes: flakeResponse.items }, null, 2));
+      return;
+    }
+    console.log(renderStatusReport({
+      repo: config.repo,
+      gatewayUrl: config.gatewayUrl,
+      summary,
+      flakes: flakeResponse.items,
+    }, activePalette(stdout.isTTY)));
+  });
+
+program.command('inspect <testId>').description('inspect attempt timeline, sparkline history, and forensics for a test')
+  .option('--limit <count>', 'maximum attempts to display', parsePositiveInt, 15)
+  .option('--json', 'output raw JSON')
+  .action(async (testId: string, options: { limit: number; json?: boolean }) => {
+    const config = loadConfig();
+    const api = new GatewayClient(config);
+    const [timelineRes, flakesSettled] = await Promise.all([
+      api.request<{ testId: string; timeline: TestTimelineEntry[] }>(`/api/tests/${encodeURIComponent(testId)}`),
+      api.flakes().catch(() => null),
+    ]);
+    if (options.json) {
+      console.log(JSON.stringify(timelineRes, null, 2));
+      return;
+    }
+    const matchingFlake = flakesSettled?.items.find((item) => item.testId === testId) ?? null;
+    console.log(renderInspectReport({
+      repo: config.repo,
+      gatewayUrl: config.gatewayUrl,
+      testId,
+      timeline: timelineRes.timeline,
+      flake: matchingFlake,
+      limit: options.limit,
+    }, activePalette(stdout.isTTY)));
+  });
+
+program.command('flakes').description('list and filter active flaky tests')
   .option('--format <format>', 'table or json', 'table')
-  .action(async (options: { format: string }) => {
+  .option('--json', 'output raw JSON (alias for --format json)')
+  .option('--category <category>', 'filter by category (e.g. PROVEN_FLAKE, ENVIRONMENT_SENSITIVE, SUSPECTED_FLAKE)')
+  .option('--root-cause <cause>', 'filter by root cause (e.g. timing_race, network_external, shared_state)')
+  .option('--min-score <score>', 'minimum flakiness score (0-100)', parseScoreInt)
+  .option('--limit <count>', 'maximum rows to display', parsePositiveInt)
+  .action(async (options: { format: string; json?: boolean; category?: string; rootCause?: string; minScore?: number; limit?: number }) => {
+    const effectiveFormat = options.json ? 'json' : options.format;
+    if (!['table', 'json'].includes(effectiveFormat)) throw new CliError(1, '--format must be table or json');
     const config = loadConfig();
     const result = await new GatewayClient(config).flakes();
-    if (options.format === 'json') console.log(JSON.stringify(result.items, null, 2));
-    else if (options.format === 'table') {
+    const filtered = filterFlakeItems(result.items, {
+      category: options.category,
+      rootCause: options.rootCause,
+      minScore: options.minScore,
+      limit: options.limit,
+    });
+    if (effectiveFormat === 'json') {
+      console.log(JSON.stringify(filtered.items, null, 2));
+    } else {
       console.log(renderFlakesReport({
         repo: config.repo,
         gatewayUrl: config.gatewayUrl,
-        items: result.items,
-      }, createPalette(Boolean(process.stdout.isTTY))));
-    } else throw new CliError(1, '--format must be table or json');
+        items: filtered.items,
+        filterSummary: filtered.filterSummary,
+        totalBeforeFilter: filtered.totalBeforeFilter,
+      }, activePalette(stdout.isTTY)));
+    }
   });
+
 program.command('quarantine <testId>').description('add, remove, or list quarantine state')
   .option('--action <action>', 'add, remove, or list', 'add')
   .option('--reason <reason>', 'audit reason')
@@ -431,7 +812,7 @@ program.command('quarantine <testId>').description('add, remove, or list quarant
           gatewayUrl: config.gatewayUrl,
           testId,
           items: matching,
-        }, createPalette(Boolean(process.stdout.isTTY))));
+        }, activePalette(stdout.isTTY)));
       }
       return;
     }
@@ -446,9 +827,10 @@ program.command('quarantine <testId>').description('add, remove, or list quarant
         testId,
         action,
         reason: options.reason,
-      }, createPalette(Boolean(process.stdout.isTTY))));
+      }, activePalette(stdout.isTTY)));
     }
   });
+
 program.command('export').description('export active flakes')
   .requiredOption('--target <target>', 'csv, json, or markdown')
   .option('--output <file>', 'write to a file instead of stdout')
@@ -457,6 +839,7 @@ program.command('export').description('export active flakes')
     const content = options.target === 'csv' ? asCsv(result.items) : options.target === 'markdown' ? asMarkdown(result.items) : options.target === 'json' ? JSON.stringify(result.items, null, 2) : (() => { throw new CliError(1, '--target must be csv, json, or markdown'); })();
     if (options.output) writeFileSync(resolve(cwd(), options.output), `${content}\n`); else console.log(content);
   });
+
 type HealthService = DoctorServiceCheck;
 type HealthCheckResponse = {
   status: string;
@@ -479,6 +862,7 @@ program.command('doctor')
   .action(async (options: { apiUrl?: string; gateway?: string; repo?: string; token?: string; json?: boolean }) => {
     let fileConfig: Config | null = null;
     let configError: string | null = null;
+    const discovered = findConfigPath();
     try {
       fileConfig = loadConfig();
     } catch (error) {
@@ -496,7 +880,11 @@ program.command('doctor')
       if (options.json) {
         console.log(JSON.stringify({ status: 'error', error: configError ?? 'Missing gatewayUrl' }, null, 2));
       } else {
-        console.error(`\x1b[31m✖ Configuration Error:\x1b[0m ${configError ?? 'Pass --api-url <url> or run "flakecheck init" first'}`);
+        console.error(renderError(
+          configError ?? 'No Gateway URL configured',
+          `Pass --gateway ${DEFAULT_GATEWAY_URL} or run "flakecheck init".`,
+          activePalette(stderr.isTTY),
+        ));
       }
       throw new CliError(1, 'Doctor check failed: missing or invalid configuration');
     }
@@ -562,7 +950,7 @@ program.command('doctor')
       console.log(JSON.stringify({
         status: overallHealthy ? 'ok' : 'degraded',
         config: {
-          path: fileConfig ? configPath : null,
+          path: fileConfig ? discovered.path : null,
           repo: repo || null,
           gatewayUrl,
           tokenConfigured: Boolean(token),
@@ -580,7 +968,7 @@ program.command('doctor')
       }, null, 2));
     } else {
       console.log(renderDoctorReport({
-        configFile: basename(configPath),
+        configFile: basename(discovered.path),
         configLoaded: Boolean(fileConfig),
         gatewayUrl,
         repo,
@@ -593,11 +981,12 @@ program.command('doctor')
         healthError,
         edge: health?.edge ?? null,
         checks,
-      }, createPalette(Boolean(process.stdout.isTTY))));
+      }, activePalette(stdout.isTTY)));
     }
 
     if (!overallHealthy) throw new CliError(1, 'Gateway health is degraded');
   });
+
 program.command('report').description('write a Markdown or JSON CI/PR report')
   .option('--format <format>', 'github-pr, markdown, or json', 'github-pr')
   .option('--json', 'output machine-readable JSON')
@@ -621,18 +1010,39 @@ program.command('report').description('write a Markdown or JSON CI/PR report')
     if (options.output) appendFileSync(resolve(cwd(), options.output), `${markdown}\n`);
     console.log(markdown);
   });
+
 program.command('demo').description('run an offline demo analysis on an embedded multi-framework dataset (no config, no account, no network)')
   .option('--json', 'output the demo analysis as JSON')
   .action((options: { json?: boolean }) => {
     const result = runDemoAnalysis();
-    console.log(options.json ? JSON.stringify(result, null, 2) : renderDemoReport(result, createPalette(Boolean(process.stdout.isTTY))));
+    console.log(options.json ? JSON.stringify(result, null, 2) : renderDemoReport(result, activePalette(stdout.isTTY)));
   });
-program.addHelpText('after', '\nTry it without an account:\n  flakecheck demo                                  offline demo on a synthetic CI dataset\n  flakecheck analyze ./junit.xml --local           analyze a local report, nothing is uploaded\n\nConfiguration for Gateway commands: .flakecheckrc.json (created by flakecheck init)\n');
+
+program.addHelpText('after', [
+  '',
+  'Quick Start (no account required):',
+  '  flakecheck demo                                       run offline demo on synthetic CI data',
+  '  flakecheck check ./test-results/junit.xml             auto-detect format & analyze locally',
+  '',
+  'Connected Workflow:',
+  '  flakecheck init                                       interactive setup (auto-detects git repo)',
+  '  flakecheck check "test-results/*.xml"                 ingest + analyze in one command',
+  '  flakecheck ingest "test-results/*.xml" --analyze      same explicit CI pipeline command',
+  '',
+  'Triage & Forensics:',
+  '  flakecheck status                                     health snapshot without re-analyzing',
+  '  flakecheck flakes --category PROVEN_FLAKE             filter active flaky tests',
+  '  flakecheck inspect <testId>                           attempt timeline, sparkline & remediation',
+  '  flakecheck quarantine <testId> --action add           quarantine a flaky test',
+  '',
+  `Configuration: ${CONFIG_FILENAME} (discovered upward from current directory; override with --config)`,
+  '',
+].join('\n'));
 
 try {
   await program.parseAsync();
 } catch (error) {
   const cliError = error instanceof CliError ? error : new CliError(1, error instanceof Error ? error.message : String(error));
-  console.error(`flakecheck: ${cliError.message}`);
+  console.error(renderError(cliError.message, cliError.hint, activePalette(stderr.isTTY)));
   exit(cliError.code);
 }

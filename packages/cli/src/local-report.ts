@@ -6,7 +6,7 @@
  * durations, slowest and failing tests, with rule-based root-cause hints.
  */
 import { classifyFailureText, sanitizeSecrets, type AttemptStatus, type RootCauseCategory } from './engine.js';
-import { createPalette, escapeMarkdownCell, formatDuration, renderTable, truncate, type Palette, type TableCell } from './terminal.js';
+import { createPalette, escapeMarkdownCell, formatDuration, renderBar, renderHeader, renderTable, truncate, type Palette, type TableCell } from './terminal.js';
 
 export const LOCAL_FORMATS = ['junit', 'ctrf', 'jest', 'vitest', 'playwright', 'pytest', 'mocha', 'go'] as const;
 export type LocalFormat = (typeof LOCAL_FORMATS)[number];
@@ -467,9 +467,11 @@ export function renderLocalTable(summary: LocalSummary, palette: Palette = creat
   const p = palette;
   const label = (text: string) => p.paint('cyan', text.padEnd(18));
   const verdictColor = summary.verdict === 'PASSED' ? 'green' : summary.verdict === 'FLAKY' ? 'yellow' : 'red';
+  const passPct = Math.round(summary.passRate * 100);
+  const passBarColor = passPct >= 95 ? 'green' : passPct >= 75 ? 'yellow' : 'red';
   const lines: string[] = [
     '',
-    `${p.paint('bold', '🧪 FlakeCheck Local Report')} ${p.paint('gray', '· analyzed on this machine, nothing was uploaded')}`,
+    renderHeader('🧪', 'FlakeCheck Local Report', 'analyzed on this machine, nothing was uploaded', p),
     '',
     `  ${label('Reports')}${summary.files.length} file(s) · format: ${summary.formats.join(', ')}`,
     `  ${label('Total tests')}${p.paint('bold', String(summary.totalTests))} (${summary.totalAttempts} attempts)`,
@@ -477,7 +479,7 @@ export function renderLocalTable(summary: LocalSummary, palette: Palette = creat
     `  ${label('Failed')}${summary.failed ? p.paint('red', String(summary.failed)) : '0'}`,
     `  ${label('Skipped')}${summary.skipped ? p.paint('gray', String(summary.skipped)) : '0'}`,
     `  ${label('Flaky (retried)')}${summary.flaky ? p.paint('yellow', String(summary.flaky)) : '0'} test(s) · ${summary.retries} extra attempt(s)`,
-    `  ${label('Pass rate')}${(summary.passRate * 100).toFixed(1)}%`,
+    `  ${label('Pass rate')}${renderBar(passPct, 100, 14, passBarColor, p)}  ${(summary.passRate * 100).toFixed(1)}%`,
     `  ${label('Duration')}${formatDuration(summary.durationMs)}`,
     `  ${label('Verdict')}${p.paint(verdictColor, p.paint('bold', summary.verdict))}`,
     '',

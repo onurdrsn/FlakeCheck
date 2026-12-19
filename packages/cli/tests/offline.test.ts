@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -266,5 +266,55 @@ describe('CLI subprocess execution without .flakecheckrc.json', () => {
     const res = runCli(['analyze'], emptyDir);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain('Missing .flakecheckrc.json');
+  });
+});
+
+describe('v0.3.0 CLI ergonomics', () => {
+  it('auto-falls back to local analysis with `check` when no config exists', () => {
+    const emptyDir = createTempDir();
+    const fixture = resolve(ingestionFixturesDir, 'junit.xml');
+    const res = runCli(['check', fixture], emptyDir);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('running offline local check');
+    expect(res.stdout).toContain('FlakeCheck Local Report');
+    expect(res.stdout).toContain('<SECRET_MASKED>');
+  });
+
+  it('exits with code 2 on `check --fail-on-flake` for flaky reports', () => {
+    const emptyDir = createTempDir();
+    const fixture = resolve(cliFixturesDir, 'junit-flaky.xml');
+    const res = runCli(['check', fixture, '--fail-on-flake'], emptyDir);
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('1 flaky test(s) found');
+  });
+
+  it('strips ANSI sequences when --no-color is passed', () => {
+    const emptyDir = createTempDir();
+    const res = runCli(['--no-color', 'demo'], emptyDir);
+    expect(res.status).toBe(0);
+    expect(res.stdout).not.toContain('\x1b[');
+    expect(res.stdout).toContain('FlakeCheck Demo');
+  });
+
+  it('lists new flagship commands in --help', () => {
+    const emptyDir = createTempDir();
+    const res = runCli(['--help'], emptyDir);
+    expect(res.status).toBe(0);
+    for (const cmd of ['check', 'status', 'inspect', 'demo', 'analyze', 'flakes', 'init']) {
+      expect(res.stdout).toContain(cmd);
+    }
+  });
+
+  it('discovers .flakecheckrc.json in parent directories', () => {
+    const rootDir = createTempDir();
+    const nestedDir = join(rootDir, 'packages', 'web');
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(
+      join(rootDir, '.flakecheckrc.json'),
+      JSON.stringify({ gatewayUrl: 'https://flakecheck.example', repo: 'acme/web', token: 'tok_123' }),
+    );
+    const res = runCli(['server', '--no-open'], nestedDir);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('https://flakecheck.example');
   });
 });

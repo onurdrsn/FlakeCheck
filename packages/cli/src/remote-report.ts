@@ -3,7 +3,20 @@
  * Brings connected CI analysis output up to parity with `flakecheck demo` using data
  * already returned by `/api/analyze`, `/api/summary`, and `/api/flakes`.
  */
-import { createPalette, formatDuration, formatPercent, renderTable, truncate, type Color, type Palette, type TableCell } from './terminal.js';
+import { classifyFailureText, sanitizeSecrets } from './engine.js';
+import {
+  createPalette,
+  formatDuration,
+  formatPercent,
+  renderBar,
+  renderHeader,
+  renderSparkline,
+  renderTable,
+  truncate,
+  type Color,
+  type Palette,
+  type TableCell,
+} from './terminal.js';
 
 export interface RemoteLatestRun {
   readonly id: string;
@@ -187,12 +200,12 @@ export function renderRemoteAnalysisReport(input: RemoteReportInput, palette: Pa
 
   // ── Header ──
   lines.push('');
-  lines.push(`${p.paint('bold', '🧪 FlakeCheck Analysis')} ${p.paint('gray', `· ${repo} (${branch}) · ${runLabel}${attemptsPart}${commitPart}`)}`);
+  lines.push(renderHeader('🧪', 'FlakeCheck Analysis', `${repo} (${branch}) · ${runLabel}${attemptsPart}${commitPart}`, p));
   lines.push('');
 
   // ── Summary ──
   lines.push(p.paint('bold', '  Summary'));
-  lines.push(`  ${label('Health Score')}${p.paint(healthColor, p.paint('bold', `${healthScore}/100`))}`);
+  lines.push(`  ${label('Health Score')}${renderBar(healthScore, 100, 14, healthColor, p)}  ${p.paint(healthColor, p.paint('bold', `${healthScore}/100`))}`);
   lines.push(`  ${label('Active Flakes')}${p.paint(analysis.flakesFound > 0 ? 'yellow' : 'green', String(analysis.flakesFound))} of ${analysis.classifiedCount} evaluated tests · ${p.paint('green', String(cleanCount))} clean`);
   lines.push(`  ${label('Runner Waste')}${p.paint('bold', formatDuration(wasteSeconds * 1000))} across ${runLabel}`);
   lines.push(`  ${label('Estimated Cost')}${p.paint('bold', formatMoney(wasteUsd))} across ${runLabel}`);
@@ -322,23 +335,91 @@ function renderQuarantineActionsSection(flakes: readonly ParsedFlake[], p: Palet
 
 /* ───────────────────────────── Flakes ───────────────────────────── */
 
+export interface FlakeFilterOptions {
+  readonly category?: string | undefined;
+  readonly rootCause?: string | undefined;
+  readonly minScore?: number | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface FlakeFilterResult {
+  readonly items: RemoteFlakeItem[];
+  readonly totalBeforeFilter: number;
+  readonly filterSummary?: string | undefined;
+}
+
+/** Deduplicates by testId, sorts by severity, and applies optional CLI filters. */
+export function filterFlakeItems(items: readonly RemoteFlakeItem[], filters: FlakeFilterOptions = {}): FlakeFilterResult {
+  const seen = new Set<string>();
+  const uniquePairs: Array<{ item: RemoteFlakeItem; parsed: ParsedFlake }> = [];
+  for (const item of items) {
+    const parsed = parseFlake(item);
+    if (seen.has(parsed.testId)) continue;
+    seen.add(parsed.testId);
+    uniquePairs.push({ item, parsed });
+  }
+  uniquePairs.sort((a, b) =>
+    categoryRank(a.parsed.category) - categoryRank(b.parsed.category)
+    || b.parsed.flakinessScore - a.parsed.flakinessScore
+    || a.parsed.filePath.localeCompare(b.parsed.filePath),
+  );
+  const totalBeforeFilter = uniquePairs.length;
+  const activeFilters: string[] = [];
+  let filtered = uniquePairs;
+
+  if (filters.category) {
+    const target = filters.category.trim().toUpperCase();
+    filtered = filtered.filter((pair) => pair.parsed.category.toUpperCase() === target);
+    activeFilters.push(`category=${target}`);
+  }
+  if (filters.rootCause) {
+    const target = filters.rootCause.trim().toLowerCase();
+    filtered = filtered.filter((pair) => pair.parsed.rootCause.toLowerCase() === target);
+    activeFilters.push(`root-cause=${target}`);
+  }
+  if (filters.minScore !== undefined && Number.isFinite(filters.minScore)) {
+    const min = filters.minScore;
+    filtered = filtered.filter((pair) => pair.parsed.flakinessScore >= min);
+    activeFilters.push(`min-score>=${min}`);
+  }
+  if (filters.limit !== undefined && Number.isFinite(filters.limit) && filters.limit > 0) {
+    filtered = filtered.slice(0, filters.limit);
+    activeFilters.push(`limit=${filters.limit}`);
+  }
+
+  return {
+    items: filtered.map((pair) => pair.item),
+    totalBeforeFilter,
+    ...(activeFilters.length > 0 ? { filterSummary: activeFilters.join(', ') } : {}),
+  };
+}
+
 export interface FlakesReportInput {
   readonly repo: string;
   readonly gatewayUrl: string;
   readonly items: readonly RemoteFlakeItem[];
+  readonly filterSummary?: string | undefined;
+  readonly totalBeforeFilter?: number | undefined;
 }
 
 export function renderFlakesReport(input: FlakesReportInput, palette: Palette = createPalette(false)): string {
   const p = palette;
   const flakes = dedupeAndSortFlakes(input.items);
-  const countLabel = flakes.length === 1 ? '1 active flake' : `${flakes.length} active flakes`;
+  const countLabel = input.totalBeforeFilter !== undefined && input.totalBeforeFilter !== flakes.length
+    ? `${flakes.length} of ${input.totalBeforeFilter} flakes`
+    : flakes.length === 1 ? '1 active flake' : `${flakes.length} active flakes`;
+  const filterSuffix = input.filterSummary ? ` (${input.filterSummary})` : '';
   const lines: string[] = [
     '',
-    `${p.paint('bold', '🧪 FlakeCheck Active Flakes')} ${p.paint('gray', `· ${input.repo} · ${countLabel}`)}`,
+    renderHeader('🧪', 'FlakeCheck Active Flakes', `${input.repo} · ${countLabel}${filterSuffix}`, p),
     '',
   ];
   if (flakes.length === 0) {
-    lines.push(`  ${p.paint('green', `✔ No active flakes detected for ${input.repo}.`)}`);
+    if (input.filterSummary) {
+      lines.push(`  ${p.paint('cyan', 'ℹ')} No flakes matched filter (${input.filterSummary}).`);
+    } else {
+      lines.push(`  ${p.paint('green', `✔ No active flakes detected for ${input.repo}.`)}`);
+    }
     lines.push('');
   } else {
     lines.push(...renderFlakesTableSection(flakes, p));
@@ -372,7 +453,7 @@ export function renderIngestReport(input: IngestReportInput, palette: Palette = 
   const label = (text: string) => p.paint('cyan', text.padEnd(16));
   const lines: string[] = [
     '',
-    `${p.paint('bold', '📥 FlakeCheck Ingest Summary')} ${p.paint('gray', `· ${input.repo}`)}`,
+    renderHeader('📥', 'FlakeCheck Ingest Summary', input.repo, p),
     '',
     `  ${label('Run ID')}${p.paint('bold', input.runId)}`,
     `  ${label('Format')}${input.format}`,
@@ -422,7 +503,7 @@ export function renderQuarantineActionReport(input: QuarantineActionInput, palet
     : p.paint('green', p.paint('bold', 'REMOVED FROM QUARANTINE'));
   const lines: string[] = [
     '',
-    p.paint('bold', '🛡️ FlakeCheck Quarantine'),
+    renderHeader('🛡️', 'FlakeCheck Quarantine', input.repo, p),
     '',
     `  ${label('Action')}${actionBadge}`,
     `  ${label('Test ID')}${input.testId}`,
@@ -449,7 +530,7 @@ export function renderQuarantineListReport(input: QuarantineListInput, palette: 
   const flakes = dedupeAndSortFlakes(input.items);
   const lines: string[] = [
     '',
-    `${p.paint('bold', '🛡️ FlakeCheck Quarantine')} ${p.paint('gray', `· ${input.testId}`)}`,
+    renderHeader('🛡️', 'FlakeCheck Quarantine', input.testId, p),
     '',
   ];
   if (flakes.length === 0) {
@@ -503,7 +584,7 @@ export function renderDoctorReport(input: DoctorReportInput, palette: Palette = 
   const label = (text: string) => p.paint('cyan', text.padEnd(16));
   const lines: string[] = [
     '',
-    `${p.paint('bold', '🩺 FlakeCheck Doctor')} ${p.paint('gray', `· ${input.gatewayUrl}`)}`,
+    renderHeader('🩺', 'FlakeCheck Doctor', input.gatewayUrl, p),
     '',
     p.paint('bold', '  Configuration'),
     `  ${label('Config File')}${input.configLoaded ? `${p.paint('green', input.configFile)} (loaded)` : p.paint('gray', `${input.configFile} not found (using CLI flags)`)}`,
@@ -567,6 +648,216 @@ export function renderDoctorReport(input: DoctorReportInput, palette: Palette = 
   } else {
     lines.push(`  ${p.paint('red', '✖ Gateway health is degraded or unreachable.')}`);
   }
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Status ───────────────────────────── */
+
+export interface StatusReportInput {
+  readonly repo: string;
+  readonly gatewayUrl: string;
+  readonly summary: RemoteSummaryResponse;
+  readonly flakes: readonly RemoteFlakeItem[];
+}
+
+export function renderStatusReport(input: StatusReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const { repo, gatewayUrl, summary } = input;
+  const uniqueFlakes = dedupeAndSortFlakes(input.flakes);
+  const activeFlakes = summary.activeFlakes ?? uniqueFlakes.length;
+  const healthScore = summary.healthScore ?? Math.max(0, 100 - activeFlakes);
+  const healthColor: Color = healthScore >= 80 ? 'green' : healthScore >= 60 ? 'yellow' : 'red';
+  const wasteSeconds = summary.wasteSeconds ?? 0;
+  const wasteUsd = summary.wasteUsd ?? 0;
+  const totalRuns = summary.totalRuns ?? summary.recentRuns?.length ?? 0;
+  const totalAttempts = summary.totalAttempts ?? 0;
+  const branch = asNonEmptyString(summary.lastBranch) ?? '-';
+  const commitSha = asNonEmptyString(summary.lastCommitSha);
+  const subtitle = `${repo} (${branch})${commitSha ? ` · commit ${commitSha.slice(0, 7)}` : ''}`;
+  const label = (text: string) => p.paint('cyan', text.padEnd(16));
+  const lines: string[] = [
+    '',
+    renderHeader('📊', 'FlakeCheck Status', subtitle, p),
+    '',
+    p.paint('bold', '  Repository Health'),
+    `  ${label('Health Score')}${renderBar(healthScore, 100, 14, healthColor, p)}  ${p.paint(healthColor, p.paint('bold', `${healthScore}/100`))}`,
+    `  ${label('Active Flakes')}${p.paint(activeFlakes > 0 ? 'yellow' : 'green', String(activeFlakes))}${summary.classifiedTests !== undefined ? ` of ${summary.classifiedTests} classified tests` : ''}`,
+    `  ${label('Runner Waste')}${p.paint('bold', formatDuration(wasteSeconds * 1000))}`,
+    `  ${label('Estimated Cost')}${p.paint('bold', formatMoney(wasteUsd))}`,
+    `  ${label('History')}${totalRuns} run(s) · ${totalAttempts} attempt(s)`,
+    '',
+  ];
+
+  const recentRuns = summary.recentRuns ?? [];
+  if (recentRuns.length > 0) {
+    const runRows: TableCell[][] = recentRuns.slice(0, 5).map((run) => [
+      { text: run.id.slice(0, 8) },
+      { text: truncate(asNonEmptyString(run.branch) ?? '-', 18) },
+      { text: asNonEmptyString(run.commitSha)?.slice(0, 7) ?? '-' },
+      { text: String(run.passedAttempts), color: run.passedAttempts > 0 ? 'green' : 'gray' },
+      { text: String(run.failedAttempts), color: run.failedAttempts > 0 ? 'red' : 'gray' },
+      { text: String(run.totalAttempts) },
+    ]);
+    lines.push(p.paint('bold', '  Recent Runs'));
+    lines.push(renderTable([
+      { header: 'RUN' },
+      { header: 'BRANCH' },
+      { header: 'COMMIT' },
+      { header: 'PASSED', align: 'right' },
+      { header: 'FAILED', align: 'right' },
+      { header: 'TOTAL', align: 'right' },
+    ], runRows, p));
+    lines.push('');
+  }
+
+  if (uniqueFlakes.length > 0) {
+    const top = uniqueFlakes.slice(0, 5);
+    lines.push(...renderFlakesTableSection(top, p));
+    if (uniqueFlakes.length > top.length) {
+      lines.push(p.paint('gray', `  Showing top ${top.length} of ${uniqueFlakes.length} active flakes. Run "flakecheck flakes" to see all.`));
+      lines.push('');
+    }
+  } else if (totalRuns < 3) {
+    lines.push(`  ${p.paint('cyan', 'ℹ')} History has ${totalRuns}/3 runs — ingest more CI runs to unlock cross-run flake detection.`);
+    lines.push('');
+  } else {
+    lines.push(`  ${p.paint('green', '✔ No active flakes reported for this repository.')}`);
+    lines.push('');
+  }
+
+  lines.push(`${p.paint('bold', 'Next:')} ${p.paint('cyan', 'flakecheck analyze --window 30')} ${p.paint('gray', '·')} ${p.paint('cyan', 'flakecheck flakes')}`);
+  lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', gatewayUrl)}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+/* ───────────────────────────── Inspect ───────────────────────────── */
+
+export interface TestTimelineEntry {
+  readonly attempt: {
+    readonly id: string;
+    readonly runId: string;
+    readonly testId: string;
+    readonly attemptNumber: number;
+    readonly status: string;
+    readonly durationMs: number;
+    readonly failureSignature?: string | null;
+    readonly rawError?: string | null;
+    readonly createdAt?: string;
+  };
+  readonly run: {
+    readonly id: string;
+    readonly branch?: string;
+    readonly commitSha?: string;
+    readonly ciWorkflow?: string;
+    readonly envFingerprint?: string;
+    readonly createdAt?: string;
+  };
+}
+
+export interface InspectReportInput {
+  readonly repo: string;
+  readonly gatewayUrl: string;
+  readonly testId: string;
+  readonly timeline: readonly TestTimelineEntry[];
+  readonly flake?: RemoteFlakeItem | null;
+  readonly limit: number;
+}
+
+function normalizeStatus(raw: string): 'PASSED' | 'FAILED' | 'SKIPPED' {
+  const upper = raw.toUpperCase();
+  if (upper === 'PASSED' || upper === 'PASS') return 'PASSED';
+  if (upper === 'SKIPPED' || upper === 'SKIP') return 'SKIPPED';
+  return 'FAILED';
+}
+
+export function renderInspectReport(input: InspectReportInput, palette: Palette = createPalette(false)): string {
+  const p = palette;
+  const { repo, gatewayUrl, testId, limit } = input;
+  const lines: string[] = [
+    '',
+    renderHeader('🔍', 'FlakeCheck Test Forensics', `${repo} · ${testId}`, p),
+    '',
+  ];
+
+  if (input.timeline.length === 0) {
+    lines.push(`  ${p.paint('cyan', 'ℹ')} No execution attempts found for ${testId} in ${repo}.`);
+    lines.push('');
+    lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', gatewayUrl)}`);
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  const parsedFlake = input.flake ? parseFlake(input.flake) : undefined;
+  const shown = input.timeline.slice(0, Math.max(1, limit));
+  const statuses = shown.map((entry) => normalizeStatus(entry.attempt.status));
+  const passedCount = statuses.filter((s) => s === 'PASSED').length;
+  const failedCount = statuses.filter((s) => s === 'FAILED').length;
+  const skippedCount = statuses.filter((s) => s === 'SKIPPED').length;
+  const avgDurationMs = Math.round(shown.reduce((sum, entry) => sum + Math.max(0, entry.attempt.durationMs), 0) / shown.length);
+
+  const errorTexts = shown
+    .filter((entry) => normalizeStatus(entry.attempt.status) === 'FAILED')
+    .map((entry) => entry.attempt.rawError ?? entry.attempt.failureSignature ?? '')
+    .filter((text) => text.trim().length > 0);
+  const inferredRc = errorTexts.length > 0 ? classifyFailureText(errorTexts) : undefined;
+  const rootCause = parsedFlake && parsedFlake.rootCause !== 'unknown'
+    ? parsedFlake.rootCause
+    : (inferredRc?.rootCause ?? 'unknown');
+  const remediation = parsedFlake?.remediation ?? (inferredRc && inferredRc.rootCause !== 'unknown' ? inferredRc.remediation : undefined);
+  const category = parsedFlake?.category ?? (failedCount > 0 && passedCount > 0 ? 'SUSPECTED_FLAKE' : failedCount > 0 ? 'STABLE_FAILURE' : 'STABLE');
+
+  const label = (text: string) => p.paint('cyan', text.padEnd(16));
+  lines.push(p.paint('bold', '  Summary'));
+  if (parsedFlake) {
+    lines.push(`  ${label('Test')}${parsedFlake.displayName}`);
+    lines.push(`  ${label('File')}${parsedFlake.filePath}`);
+  }
+  lines.push(`  ${label('Classification')}${p.paint(categoryColor(category), category)} · root cause: ${rootCause}`);
+  lines.push(`  ${label('Attempts')}${p.paint('green', `${passedCount} passed`)} · ${p.paint(failedCount > 0 ? 'red' : 'gray', `${failedCount} failed`)} · ${p.paint('gray', `${skippedCount} skipped`)} (avg ${formatDuration(avgDurationMs)})`);
+  // Chronological sparkline: timeline API returns newest→oldest, so reverse for oldest→newest.
+  lines.push(`  ${label('History')}${renderSparkline([...statuses].reverse(), p)}  ${p.paint('gray', '(oldest → newest)')}`);
+  lines.push('');
+
+  const timelineRows: TableCell[][] = shown.map((entry) => {
+    const status = normalizeStatus(entry.attempt.status);
+    const statusColor: Color = status === 'PASSED' ? 'green' : status === 'FAILED' ? 'red' : 'gray';
+    const rawErr = entry.attempt.rawError ?? entry.attempt.failureSignature ?? '';
+    const sanitizedErr = status === 'FAILED' && rawErr.trim()
+      ? truncate(sanitizeSecrets(rawErr).replace(/\s+/g, ' ').trim(), 44)
+      : '-';
+    return [
+      { text: entry.run.id.slice(0, 8) },
+      { text: truncate(asNonEmptyString(entry.run.branch) ?? '-', 14) },
+      { text: asNonEmptyString(entry.run.commitSha)?.slice(0, 7) ?? '-' },
+      { text: `#${entry.attempt.attemptNumber}` },
+      { text: status, color: statusColor },
+      { text: formatDuration(entry.attempt.durationMs) },
+      { text: sanitizedErr, color: status === 'FAILED' ? 'gray' : 'gray' },
+    ];
+  });
+  lines.push(p.paint('bold', `  Execution Timeline (${shown.length} of ${input.timeline.length})`));
+  lines.push(renderTable([
+    { header: 'RUN' },
+    { header: 'BRANCH' },
+    { header: 'COMMIT' },
+    { header: 'TRY', align: 'right' },
+    { header: 'STATUS' },
+    { header: 'DURATION', align: 'right' },
+    { header: 'ERROR' },
+  ], timelineRows, p));
+  lines.push('');
+
+  if (remediation) {
+    lines.push(p.paint('bold', '  Remediation'));
+    lines.push(`  ${p.paint('gray', remediation)}`);
+    lines.push('');
+  }
+  if (FLAKY_CATEGORIES.has(category)) {
+    lines.push(`${p.paint('bold', 'Quarantine:')} ${p.paint('cyan', `flakecheck quarantine ${testId} --action add --reason "${category}: ${rootCause}"`)}`);
+  }
+  lines.push(`${p.paint('bold', 'Dashboard:')} ${p.paint('cyan', gatewayUrl)}`);
   lines.push('');
   return lines.join('\n');
 }
