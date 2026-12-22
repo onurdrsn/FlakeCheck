@@ -40,8 +40,8 @@ The Workers intentionally use `drizzle-orm/neon-http`. Inserts are idempotent an
 
 ## Requirements
 
-- **Node.js** 20 or newer
-- **pnpm** 11 (`corepack enable` is recommended; repo `packageManager` is pinned to `pnpm@10.5.2`)
+- **Node.js** 22.19.0 or newer (Node 24 recommended, matching Cloudflare Workers Builds)
+- **pnpm** 12.30.1 (pinned via `packageManager` in `package.json`)
 - **Cloudflare Wrangler** 4 for local Workers dev and deployment
 - **Neon PostgreSQL** database with the shared schema applied
 

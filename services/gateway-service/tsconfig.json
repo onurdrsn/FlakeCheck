@@ -5,5 +5,5 @@
     "types": ["@cloudflare/workers-types"],
     "jsx": "react-jsx"
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "web/**/*.tsx", "web/**/*.ts"]
+  "include": ["src/**/*.ts", "web/**/*.tsx", "web/**/*.ts"]
 }
