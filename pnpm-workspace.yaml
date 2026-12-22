@@ -1,6 +1,20 @@
 packages:
   - "packages/*"
   - "services/*"
+
 allowBuilds:
   esbuild: true
   workerd: true
+  sharp: true
+
+minimumReleaseAgeExclude:
+  - miniflare@5.20261217.1
+  - wrangler@4.177.0
+
+overrides:
+  "vite@6": "^6.4.6"
+  "semver@6": "^6.3.2"
+  "semver@7": "^7.8.6"
+  "drizzle-orm": "^0.45.2"
+  "postcss-selector-parser": "^7.1.6"
+  "@esbuild-kit/core-utils>esbuild": "^0.25.12"
