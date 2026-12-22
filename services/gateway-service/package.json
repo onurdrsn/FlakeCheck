@@ -13,10 +13,10 @@
   "dependencies": {
     "@cloudflare/workers-types": "^4.20250913.0",
     "@flakecheck/shared-kernel": "workspace:*",
-    "@neondatabase/serverless": "^0.10.4",
+    "@neondatabase/serverless": "^1.1.0",
     "@vitejs/plugin-react": "^4.4.1",
     "drizzle-orm": "^0.45.2",
-    "hono": "^4.7.2",
+    "hono": "^4.13.23",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zod": "^4.6.7"
