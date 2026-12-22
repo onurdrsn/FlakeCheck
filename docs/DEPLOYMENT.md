@@ -5,7 +5,7 @@ This guide covers everything required to deploy, migrate, monitor, back up, and 
 ---
 
 ## 1. Prerequisites
-- Node.js `>= 20` and `pnpm` (`10.5.2`)
+- Node.js `>= 22.19.0` (Node 24 recommended, matching Cloudflare Workers Builds) and pnpm `12.30.1` (pinned via `packageManager` in `package.json`)
 - Cloudflare account with Workers & Assets enabled (`npx wrangler login`)
 - Neon PostgreSQL project (create separate `staging` and `production` branches in Neon)
 

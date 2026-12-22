@@ -21,6 +21,6 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250913.0",
     "@neondatabase/serverless": "^1.2.2",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }
